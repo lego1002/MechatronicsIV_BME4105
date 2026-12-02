@@ -17,6 +17,19 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   - `vacuum-ros2` (`docker/ros2/Dockerfile`): ROS2 Humble + pyserial + websockets 12.0.
 - The host has no dialout access for scripts by default. Containers get `--device` + `--group-add dialout`.
 
+## v3 car (2026-11-20 →): read `docs/v3/` first
+
+The user designs hardware with another Claude in a claude.ai project; teammates have no accounts. `docs/v3/` is the
+shared source of truth between that Claude, this agent and the teammates:
+- `docs/v3/README.md`: decisions so far (modules + Wago instead of one big perfboard, 200 mm nozzle P9 with dust trap,
+  new impeller P12 + sealed lid P11 because the old impeller was upside down and the lid was open, v2.2 P1/P6/P7 reused).
+- `docs/v3/腳位與接線.md`: **v3 pin map** (each device's pins grouped on one connector; L298N on D8–D13, fan D6,
+  servo D7, 4× HC-SR04 on D2/D3, D4/D5, A0/A1, A2/A3, buzzer moved to Pi GPIO17) and the `config.h` changes to make
+  **once the v3 board exists**. Until then the firmware stays on the v2.2 pins below. Don't change pins before the user says the v3 board is wired.
+- `docs/v3/測試紀錄.md`: append hardware test results here (newest first) so the claude.ai side sees them too.
+- `docs/v3/組員任務.md`: task cards for teammates. `docs/v3/cad/`: plate DXFs and one STEP per printed part.
+If something in `docs/v3/` contradicts the notes below, the newer date wins.
+
 ## Hardware status (as of 2026-10-16)
 
 - **MCU switched from STM32 Nucleo-L432KC to Arduino Nano** (ATmega328P, FT232R USB-serial, Optiboot @115200,
