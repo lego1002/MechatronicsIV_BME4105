@@ -17,6 +17,11 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   - `vacuum-ros2` (`docker/ros2/Dockerfile`): ROS2 Humble + pyserial + websockets 12.0.
 - The host has no dialout access for scripts by default. Containers get `--device` + `--group-add dialout`.
 
+## Final autonomous run (12/11): read `docs/期末自走計畫.md` first
+
+Goal, scoring priorities, software architecture, milestones by date. It is software-only on purpose: hardware details
+come from the user, not from this file or the hardware notes below.
+
 ## v3 car (2026-11-20 →): read `docs/v3/` first
 
 The user designs hardware with another Claude in a claude.ai project; teammates have no accounts. `docs/v3/` is the
