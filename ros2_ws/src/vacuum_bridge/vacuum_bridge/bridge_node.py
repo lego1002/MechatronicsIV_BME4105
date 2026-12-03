@@ -12,16 +12,20 @@
       /vacuum/state   std_msgs/Bool         吸塵器實際狀態（以韌體回報為準，latched）
       /motor/accel_state std_msgs/UInt16    韌體回報的實際加速時間 ms（latched）
       /camera/tilt    std_msgs/Int16        韌體回報的相機搖臂目標角度（-1 = 放鬆，latched）
+      /range/front、/range/left、/range/right  sensor_msgs/Range  超音波距離（公尺，沒回波 = +inf）
 服務  /imu/zero       std_srvs/Trigger      航向角歸零（車子要靜止 2 秒）
 """
 import threading
 import time
+
+import math
 
 import rclpy
 import serial
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
+from sensor_msgs.msg import Range
 from std_msgs.msg import Bool, Float32, Int16, String, UInt8, UInt16
 from std_srvs.srv import Trigger
 
@@ -53,6 +57,9 @@ class Bridge(Node):
         self.pub_cam = self.create_publisher(Int16, 'camera/tilt', latched)
         self.create_subscription(Int16, 'camera/tilt_cmd', self.on_cam, 10)
         self.create_service(Trigger, 'imu/zero', self.on_zero)
+        # 超音波：D 訊息的欄位位置（前 2、右 3、左 6，左是後來加在最後面的）
+        self.pub_range = {name: (idx, self.create_publisher(Range, f'range/{name}', 10))
+                          for name, idx in (('front', 2), ('right', 3), ('left', 6))}
 
         self.ser = None
         self.write_lock = threading.Lock()
@@ -94,7 +101,9 @@ class Bridge(Node):
                         self.on_line(raw.decode(errors='replace').strip())
                     elif time.monotonic() - last_rx > self.silence_timeout:
                         self.reset_mcu()
-                        last_rx = time.monotonic()
+                        # CH340 被雜訊打到時 kernel 會停掉讀取（dmesg「urb stopped: -32」），
+                        # 之後只有關掉重開序列埠才收得到資料，所以一律重開
+                        raise serial.SerialException('沒資料，重開序列埠')
             except (serial.SerialException, OSError) as e:
                 self.get_logger().warn(f'serial: {e}，1 秒後重試', throttle_duration_sec=10)
                 with self.write_lock:
@@ -104,6 +113,25 @@ class Bridge(Node):
                 self.pub_status.publish(UInt8(data=255))
                 self.pub_vacuum.publish(Bool(data=False))
                 time.sleep(1.0)
+
+    def publish_ranges(self, f):
+        stamp = self.get_clock().now().to_msg()
+        for name, (idx, pub) in self.pub_range.items():
+            if idx >= len(f):
+                continue  # 舊韌體沒有這一欄
+            try:
+                cm = int(f[idx])
+            except ValueError:
+                continue
+            msg = Range()
+            msg.header.stamp = stamp
+            msg.header.frame_id = f'us_{name}'
+            msg.radiation_type = Range.ULTRASOUND
+            msg.field_of_view = 0.26  # HC-SR04 約 15 度
+            msg.min_range = 0.02
+            msg.max_range = 4.0
+            msg.range = math.inf if cm < 0 else cm / 100.0  # REP 117：沒回波 = +inf
+            pub.publish(msg)
 
     def reset_mcu(self):
         # Nano 平常每秒回報 50 次，完全沒資料就是當機了（韌體看門狗也沒救回來），用 DTR 硬體重置
@@ -129,6 +157,7 @@ class Bridge(Node):
                 self.pub_status.publish(UInt8(data=int(f[4])))
             except ValueError:
                 pass
+            self.publish_ranges(f)
         elif parts[0] == 'L' and len(parts) == 2:
             self.get_logger().info(f'mcu: {parts[1]}')
             self.pub_log.publish(String(data=parts[1]))

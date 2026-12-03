@@ -435,9 +435,28 @@ static void reportMotorWarning() {
 static bool vacuumOn = false;
 static uint32_t lastRxMs = 0;
 
+#ifndef VACUUM_SOFTSTART_MS
+#define VACUUM_SOFTSTART_MS 0
+#endif
+static uint32_t vacuumOnMs = 0;
+static uint8_t vacuumDuty = 0;  // 軟啟動時目前的工作週期（0~255）
+
+static void vacuumWrite(uint8_t duty) {
+  vacuumDuty = duty;
+  if (VACUUM_ON_LEVEL == LOW) duty = 255 - duty;
+  if (duty == 0) digitalWrite(PIN_VACUUM, LOW);
+  else if (duty == 255) digitalWrite(PIN_VACUUM, HIGH);
+  else analogWrite(PIN_VACUUM, duty);
+}
+
 static void setVacuum(bool on) {
+  if (on && !vacuumOn) vacuumOnMs = millis();
   vacuumOn = on;
-  if (PIN_VACUUM >= 0) digitalWrite(PIN_VACUUM, on ? VACUUM_ON_LEVEL : !VACUUM_ON_LEVEL);
+  if (PIN_VACUUM >= 0) {
+    // 有硬體 PWM 又有設軟啟動：從 0 開始，vacuumUpdate() 慢慢拉高；其他情況直接開／關
+    bool soft = on && VACUUM_SOFTSTART_MS > 0 && hasHwPwm(PIN_VACUUM);
+    vacuumWrite(on ? (soft ? 0 : 255) : 0);
+  }
   if (PIN_VACUUM_RELAY >= 0) digitalWrite(PIN_VACUUM_RELAY, on ? VACUUM_RELAY_ON_LEVEL : !VACUUM_RELAY_ON_LEVEL);
 }
 
@@ -447,6 +466,12 @@ static void vacuumInit() {
   setVacuum(false);
   if (PIN_VACUUM >= 0) pinMode(PIN_VACUUM, OUTPUT);
   if (PIN_VACUUM_RELAY >= 0) pinMode(PIN_VACUUM_RELAY, OUTPUT);
+}
+
+static void vacuumUpdate() {
+  if (PIN_VACUUM < 0 || !vacuumOn || vacuumDuty == 255) return;
+  uint32_t el = millis() - vacuumOnMs;
+  vacuumWrite(el >= VACUUM_SOFTSTART_MS ? 255 : (uint8_t)(el * 255UL / VACUUM_SOFTSTART_MS));
 }
 
 // ---------------- 相機搖臂伺服馬達 ----------------
@@ -529,6 +554,118 @@ static void camUpdate() {
     camPosX10 += d > step ? step : d < -step ? -step : d;
   }
   camOutput(camPosX10);
+}
+
+// ---------------- 超音波 HC-SR04 ----------------
+// 三顆輪流：每 US_PERIOD_MS 觸發下一顆，ECHO 的上升／下降邊緣由 pin-change 中斷記 micros()，主迴圈不會被卡住。
+// 每顆保留最近 3 次讀數取中位數（沒回波當作無限遠），偶發的雜訊或漏接不會讓距離跳一下。
+// 距離 cm = 脈寬 µs / 58；-1 = 沒回波（超過 US_MAX_CM、沒接或太近）
+enum { US_F, US_L, US_R, US_N };
+static int16_t usCm[US_N] = {-1, -1, -1};
+#if defined(ARDUINO_ARCH_AVR) && PIN_US_F_TRIG >= 0
+static const uint8_t usTrig[US_N] = {PIN_US_F_TRIG, PIN_US_L_TRIG, PIN_US_R_TRIG};
+static const uint8_t usEcho[US_N] = {PIN_US_F_ECHO, PIN_US_L_ECHO, PIN_US_R_ECHO};
+static int16_t usHist[US_N][3] = {{-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}};
+static uint8_t usHistIdx[US_N] = {0, 0, 0};
+static volatile uint8_t *usEchoIn;   // 目前量測那顆的 ECHO 輸入暫存器和位元
+static volatile uint8_t usEchoMask = 0;
+static volatile uint32_t usRiseUs = 0, usWidthUs = 0;
+static volatile uint8_t usPhase = 0;  // 0 閒置 / 1 等上升 / 2 等下降 / 3 量到了
+// 量測順序：前方每 60ms（停車要準）、右每 90ms（沿牆）、左每 180ms（只有置中用）
+static const uint8_t usSeq[] = {US_F, US_R, US_F, US_R, US_F, US_L};
+static uint8_t usSeqIdx = 0;
+static uint8_t usCur = US_F;
+static uint32_t usTrigMs = 0;
+
+static void usIsr() {
+  if (!usEchoMask) return;
+  bool high = *usEchoIn & usEchoMask;
+  if (usPhase == 1 && high) {
+    usRiseUs = micros();
+    usPhase = 2;
+  } else if (usPhase == 2 && !high) {
+    usWidthUs = micros() - usRiseUs;
+    usPhase = 3;
+  }
+}
+ISR(PCINT0_vect) { usIsr(); }
+ISR(PCINT1_vect) { usIsr(); }
+ISR(PCINT2_vect) { usIsr(); }
+
+// 三筆都有回波才取中位數；有沒回波的就用最新一筆有回波的（原本把沒回波當最大值，
+// 一漏回波中位數就變成較舊、較大的那筆，靠近牆時讀數卡住，12-04 因此撞牆）
+static int16_t usFilter(const int16_t *h, uint8_t newest) {
+  if (h[0] >= 0 && h[1] >= 0 && h[2] >= 0)
+    return max(min(h[0], h[1]), min(max(h[0], h[1]), h[2]));
+  for (uint8_t k = 0; k < 3; k++) {
+    int16_t v = h[(newest + 3 - k) % 3];
+    if (v >= 0) return v;
+  }
+  return -1;
+}
+
+static void usInit() {
+  for (uint8_t i = 0; i < US_N; i++) {
+    pinMode(usTrig[i], OUTPUT);
+    digitalWrite(usTrig[i], LOW);
+    pinMode(usEcho[i], INPUT);
+    *digitalPinToPCICR(usEcho[i]) |= _BV(digitalPinToPCICRbit(usEcho[i]));
+    *digitalPinToPCMSK(usEcho[i]) |= _BV(digitalPinToPCMSKbit(usEcho[i]));
+  }
+}
+
+static void usUpdate() {
+  uint32_t now = millis();
+  if (now - usTrigMs < US_PERIOD_MS) return;
+  // 上一顆的結果（量到了，或時間到還沒回來 = 沒回波）
+  if (usEchoMask) {
+    noInterrupts();
+    uint8_t phase = usPhase;
+    uint32_t w = usWidthUs;
+    usEchoMask = 0;
+    usPhase = 0;
+    interrupts();
+    int16_t cm = -1;
+    if (phase == 3) {
+      uint32_t c = w / 58;
+      if (c >= 2 && c <= US_MAX_CM) cm = c;
+    }
+    usHist[usCur][usHistIdx[usCur]] = cm;
+    usCm[usCur] = usFilter(usHist[usCur], usHistIdx[usCur]);
+    usHistIdx[usCur] = (usHistIdx[usCur] + 1) % 3;
+    usSeqIdx = (usSeqIdx + 1) % sizeof(usSeq);
+    usCur = usSeq[usSeqIdx];
+  }
+  // 觸發下一顆：TRIG 拉高 10µs
+  usTrigMs = now;
+  noInterrupts();
+  usEchoIn = portInputRegister(digitalPinToPort(usEcho[usCur]));
+  usEchoMask = digitalPinToBitMask(usEcho[usCur]);
+  usPhase = (*usEchoIn & usEchoMask) ? 0 : 1;  // ECHO 還是高（上一次沒結束）就放棄這輪
+  interrupts();
+  digitalWrite(usTrig[usCur], HIGH);
+  delayMicroseconds(10);
+  digitalWrite(usTrig[usCur], LOW);
+}
+#else
+static void usInit() {}
+static void usUpdate() {}
+#endif
+
+// ---------------- 電池電壓 ----------------
+static float vbatAdc = -1;  // 低通濾波後的 ADC 值（0~1023），-1 = 還沒讀過
+static uint32_t vbatMs = 0;
+
+static void vbatUpdate() {
+  if (PIN_VBAT < 0 || millis() - vbatMs < 20) return;
+  vbatMs = millis();
+  int r = analogRead(PIN_VBAT);
+  vbatAdc = vbatAdc < 0 ? r : vbatAdc + 0.05f * (r - vbatAdc);  // 時間常數約 0.4 秒，濾掉馬達造成的跳動
+}
+
+static long vbatMv() {
+  if (PIN_VBAT < 0 || vbatAdc < 0) return -1;
+  return (long)(vbatAdc * VBAT_VREF_MV / 1023.0f * VBAT_SCALE);
 }
 
 // ---------------- 序列埠指令 ----------------
@@ -708,8 +845,9 @@ void setup() {
 #endif
   vacuumInit();
   camInit();
+  usInit();
   Serial.begin(SERIAL_BAUD);
-  pinMode(LED_BUILTIN, OUTPUT);
+  if (PIN_LED >= 0) pinMode(PIN_LED, OUTPUT);
 
   bool shorted = solderBridgesShorted();
   motorsInit(shorted);
@@ -745,7 +883,7 @@ void setup() {
   Serial.print(hasHwPwm(PIN_PWMA) ? "hw" : "soft");
   Serial.print(" B=");
   Serial.println(hasHwPwm(PIN_PWMB) ? "hw" : "soft");
-  if (PIN_STBY < 0) Serial.println("L STBY pin not set: tie TB6612 STBY to 3.3V or set PIN_STBY");
+  if (PIN_STBY < 0) Serial.println(F("L STBY pin not set (ok for L298N; TB6612 needs STBY tied high)"));
   imuOk = imuInit();
   imuRetryMs = millis();
   lastImuUs = micros();
@@ -787,6 +925,9 @@ void loop() {
   mixUpdate();
   rampUpdate();
   camUpdate();
+  vacuumUpdate();
+  usUpdate();
+  vbatUpdate();
 
   // 安全機制：Pi 沒有任何指令進來就關吸塵器
   if (vacuumOn && millis() - lastRxMs > VACUUM_TIMEOUT_MS) {
@@ -805,17 +946,25 @@ void loop() {
   static uint32_t lastReport = 0;
   if (millis() - lastReport >= REPORT_PERIOD_MS) {
     lastReport = millis();
-    // D <yaw 度> <角速度 度/秒> <前方 cm> <右側 cm> <狀態>
-    // 狀態：0 正常 / 1 校正中 / 2 IMU 錯誤；超音波還沒接，先回傳 -1
+    // D <yaw 度> <角速度 度/秒> <前方 cm> <右側 cm> <狀態> <電池 mV> <左側 cm>
+    // 狀態：0 正常 / 1 校正中 / 2 IMU 錯誤；距離 -1 = 沒回波；左側是後來加的，放最後面，舊的解析程式不受影響
     Serial.print("D ");
     Serial.print(yawDeg, 2);
     Serial.print(' ');
     Serial.print(rateDps, 2);
-    Serial.print(" -1 -1 ");
-    Serial.println(!imuOk ? 2 : calibrating ? 1 : 0);
+    Serial.print(' ');
+    Serial.print(usCm[US_F]);
+    Serial.print(' ');
+    Serial.print(usCm[US_R]);
+    Serial.print(' ');
+    Serial.print(!imuOk ? 2 : calibrating ? 1 : 0);
+    Serial.print(' ');
+    Serial.print(vbatMv());  // 電池電壓 mV，-1 = 沒接
+    Serial.print(' ');
+    Serial.println(usCm[US_L]);
   }
 
   // LED：校正中快閃、正常慢閃、IMU 錯誤恆亮
   uint32_t period = !imuOk ? 0 : calibrating ? 100 : 1000;
-  digitalWrite(LED_BUILTIN, period == 0 ? HIGH : (millis() / period) % 2);
+  if (PIN_LED >= 0) digitalWrite(PIN_LED, period == 0 ? HIGH : (millis() / period) % 2);
 }

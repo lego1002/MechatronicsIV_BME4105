@@ -44,7 +44,7 @@ def wait_ready():
     end = time.time() + 6
     while time.time() < end:
         for l in read_lines():
-            if l.startswith('D ') and l.split()[-1] == '0':
+            if l.startswith('D ') and l.split()[5] == '0':
                 return True
     return False
 
@@ -78,7 +78,7 @@ for ramp in (0, 300):
         d, logs = run(lin, ang, sec)
         if lin == 0 and ang == 0:
             send('S')
-        ok = [l.split() for l in d if len(l.split()) == 6]
+        ok = [l.split() for l in d if len(l.split()) >= 6]
         rates = [float(x[2]) for x in ok]
         yaws = [float(x[1]) for x in ok]
         status = {x[5] for x in ok}

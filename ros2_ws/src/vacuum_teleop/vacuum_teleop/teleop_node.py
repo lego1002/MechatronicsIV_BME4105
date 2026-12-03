@@ -7,19 +7,21 @@
 網頁用 HTTP Basic Auth（帳號隨意，只檢查密碼）；通過後伺服器把這次啟動產生的 token 塞進網頁，
 WebSocket 要帶 ?k=<token> 才接受，所以沒密碼的人不能直接連 /ws 控制馬達。密碼留空 = 不檢查。
 
-瀏覽器 -> 伺服器  {"t":"cmd","v":-1~1,"w":-1~1}   {"t":"zero"}   {"t":"vacuum","on":bool}   {"t":"ping","id":n}
+瀏覽器 -> 伺服器  {"t":"cmd","v":-1~1,"w":-1~1}（自走執行中推搖桿 = 停止自走）   {"t":"mission_stop"}   {"t":"zero"}   {"t":"vacuum","on":bool}   {"t":"ping","id":n}
                   {"t":"accel","ms":n}（加速時間，PWM 0→255 的毫秒數）
                   {"t":"cam","deg":n}（相機搖臂角度 0~180）  {"t":"cam_preset","name":"cruise|paper|red"}
                   {"t":"cam_save","name":...}（把目前角度存成這個模式）
+                  {"t":"guide","cfg":{...}}（看紙片模式的吸嘴參考線參數，見 GUIDE）
 相機搖臂模式的角度存在 presets_file（預設 /ws/camera_presets.json = ros2_ws/camera_presets.json，不進 git），
 啟動時自動轉到「巡航」。
-伺服器 -> 瀏覽器  {"t":"tel",...} 25Hz           {"t":"pong","id":n}   {"t":"log","msg":...}
+伺服器 -> 瀏覽器  {"t":"tel",...} 25Hz（us = 超音波 {front,left,right} cm，-1 沒回波、null 沒資料；mis = 自走狀態）           {"t":"pong","id":n}   {"t":"log","msg":...}
 """
 import asyncio
 import base64
 import binascii
 import hmac
 import json
+import math
 import os
 import secrets
 import threading
@@ -32,12 +34,19 @@ from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
+from sensor_msgs.msg import Range
 from std_msgs.msg import Bool, Float32, Int16, String, UInt8, UInt16
 from std_srvs.srv import Trigger
 
 
 # 相機搖臂預設模式（角度 0~180），網頁上可以改並存檔。實際角度要看搖臂怎麼裝，第一次用請在網頁上校正
 CAM_PRESETS = {'cruise': 90, 'paper': 60, 'red': 120}
+# 看紙片模式的吸嘴參考線（網頁把地面上兩條平行線投影到畫面上）：
+#   w 吸嘴寬度 mm、off 吸嘴中心相對鏡頭的左右偏移 mm（+ = 右）、h 鏡頭離地高度 cm、
+#   tilt 搖臂在「看紙片」角度時鏡頭往下的俯角（度）、sign 舵機角度變大時鏡頭往上 = 1 / 往下 = -1、
+#   fov 鏡頭水平視角（C310 640x480 約 50 度）
+GUIDE = {'w': 20, 'off': 0, 'h': 10, 'tilt': 15, 'sign': 1, 'fov': 50}
+GUIDE_RANGE = {'w': (1, 500), 'off': (-300, 300), 'h': (1, 100), 'tilt': (-30, 90), 'sign': (-1, 1), 'fov': (20, 120)}
 
 
 class Teleop(Node):
@@ -49,29 +58,40 @@ class Teleop(Node):
 
         self.presets_file = self.declare_parameter('presets_file', '/ws/camera_presets.json').value
         self.presets = dict(CAM_PRESETS)
+        self.guide = dict(GUIDE)
         try:
             with open(self.presets_file) as f:
                 saved = json.load(f)
             self.presets.update({k: int(v) for k, v in saved.items() if k in CAM_PRESETS})
-        except (OSError, ValueError, TypeError):
+            self.set_guide(saved.get('guide', {}), save=False)
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
         self.cam_target = self.presets['cruise']
+        self.cam_mode = 'cruise'  # 最後選的模式；微調角度不會改變模式（看紙片模式才顯示吸嘴線）
 
         # cam = 韌體回報的搖臂角度（-1 放鬆、None 未知），camp = 各模式角度
         self.state = {'yaw': 0.0, 'rate': 0.0, 'st': 255, 'rtt': None, 'vac': False, 'acc': None,
-                      'cam': None, 'camt': self.cam_target, 'camp': self.presets}
+                      'cam': None, 'camt': self.cam_target, 'camp': self.presets, 'camm': self.cam_mode,
+                      'guide': self.guide, 'us': {'front': None, 'left': None, 'right': None},
+                      'mis': None}
+        self.us_time = {k: 0.0 for k in self.state['us']}
         self.logs = []
         self.cmd = (0.0, 0.0)
         self.cmd_time = 0.0
+        self.cmd_fresh = False  # 上一輪有沒有在發 cmd_vel（過期時補一個 0，之後就不發，讓自走任務可以用）
 
         self.create_subscription(Float32, 'imu/yaw', lambda m: self.state.update(yaw=m.data), 10)
         self.create_subscription(Float32, 'imu/yaw_rate', lambda m: self.state.update(rate=m.data), 10)
         self.create_subscription(UInt8, 'mcu/status', lambda m: self.state.update(st=m.data), 10)
         self.create_subscription(Float32, 'mcu/rtt_ms', lambda m: self.state.update(rtt=m.data), 10)
         self.create_subscription(String, 'mcu/log', lambda m: self.logs.append(m.data), 10)
+        for name in self.state['us']:
+            self.create_subscription(Range, f'range/{name}', lambda m, n=name: self.on_range(n, m), 10)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(Bool, 'vacuum/state', lambda m: self.state.update(vac=m.data), latched)
         self.create_subscription(UInt16, 'motor/accel_state', lambda m: self.state.update(acc=m.data), latched)
+        self.create_subscription(String, 'mission/state', lambda m: self.state.update(mis=m.data), latched)
+        self.pub_mission = self.create_publisher(String, 'mission/cmd', 10)
         self.pub_accel = self.create_publisher(UInt16, 'motor/accel_ms', 10)
         self.create_subscription(Int16, 'camera/tilt', lambda m: self.state.update(cam=m.data), latched)
         self.pub_cam = self.create_publisher(Int16, 'camera/tilt_cmd', 10)
@@ -82,13 +102,35 @@ class Teleop(Node):
         self.zero_client = self.create_client(Trigger, 'imu/zero')
         self.create_timer(0.05, self.publish_cmd)
 
+    def on_range(self, name, m):
+        # 網頁收到的是 cm；-1 = 沒回波（太遠、沒接），None = 沒有資料
+        self.state['us'][name] = -1 if math.isinf(m.range) or math.isnan(m.range) else round(m.range * 100)
+        self.us_time[name] = time.monotonic()
+
+    def mission_running(self):
+        return (self.state['mis'] or '').startswith('running')
+
+    def stop_mission(self):
+        if self.mission_running():
+            self.pub_mission.publish(String(data='stop'))
+            self.logs.append('網頁：停止自走')
+
     def set_cmd(self, v, w):
         self.cmd = (max(-1.0, min(1.0, float(v))), max(-1.0, min(1.0, float(w))))
         self.cmd_time = time.monotonic()
+        if self.cmd != (0.0, 0.0):
+            self.stop_mission()  # 有人在網頁上開車：自走讓位
 
     def publish_cmd(self):
-        # 瀏覽器斷線或分頁切走時，指令會過期 -> 送 0
-        v, w = self.cmd if time.monotonic() - self.cmd_time < self.cmd_timeout else (0.0, 0.0)
+        # 只在網頁有送指令時發 cmd_vel；過期（瀏覽器斷線、分頁切走）補一個 0 就停發，
+        # 不然一直發 0 會跟自走任務搶 /cmd_vel。bridge 自己 0.3 秒沒指令也會停車。
+        fresh = time.monotonic() - self.cmd_time < self.cmd_timeout
+        if not fresh and not self.cmd_fresh:
+            return
+        self.cmd_fresh = fresh
+        v, w = self.cmd if fresh else (0.0, 0.0)
+        if v == 0.0 and w == 0.0 and self.mission_running():
+            return  # 網頁剛打開會送幾個 0，不要打斷自走
         msg = Twist()
         msg.linear.x = v
         msg.angular.z = w
@@ -109,13 +151,31 @@ class Teleop(Node):
         self.state['camt'] = self.cam_target
         self.pub_cam.publish(Int16(data=self.cam_target))
 
+    def set_mode(self, name):
+        self.cam_mode = name
+        self.state['camm'] = name
+        self.set_cam(self.presets[name])
+
     def save_preset(self, name):
         self.presets[name] = self.cam_target
+        self.cam_mode = self.state['camm'] = name
+        self.save()
+
+    def set_guide(self, cfg, save=True):
+        for k, (lo, hi) in GUIDE_RANGE.items():
+            v = cfg.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                self.guide[k] = max(lo, min(hi, float(v)))
+        self.guide['sign'] = -1 if self.guide['sign'] < 0 else 1
+        if save:
+            self.save()
+
+    def save(self):
         try:
             with open(self.presets_file, 'w') as f:
-                json.dump(self.presets, f, indent=1)
+                json.dump({**self.presets, 'guide': self.guide}, f, indent=1)
         except OSError as e:
-            self.get_logger().warn(f'存相機模式失敗：{e}')
+            self.get_logger().warn(f'存相機設定失敗：{e}')
 
     def zero(self):
         if self.zero_client.service_is_ready():
@@ -163,6 +223,8 @@ def serve(node):
                     node.set_cmd(m.get('v', 0), m.get('w', 0))
                 elif t == 'ping':
                     await ws.send(json.dumps({'t': 'pong', 'id': m.get('id')}))
+                elif t == 'mission_stop':
+                    node.stop_mission()
                 elif t == 'zero':
                     node.zero()
                 elif t == 'vacuum':
@@ -172,12 +234,14 @@ def serve(node):
                 elif t == 'cam' and isinstance(m.get('deg'), (int, float)):
                     node.set_cam(m['deg'])
                 elif t == 'cam_preset' and m.get('name') in node.presets:
-                    node.set_cam(node.presets[m['name']])
+                    node.set_mode(m['name'])
                 elif t == 'cam_save' and m.get('name') in node.presets:
                     node.save_preset(m['name'])
+                elif t == 'guide' and isinstance(m.get('cfg'), dict):
+                    node.set_guide(m['cfg'])
         finally:
             clients.discard(ws)
-            if not clients:  # 沒有人在看了：停車、關吸塵器
+            if not clients and not node.mission_running():  # 沒有人在看了：停車、關吸塵器（自走中不管）
                 node.set_cmd(0, 0)
                 node.set_vacuum(False)
 
@@ -187,6 +251,10 @@ def serve(node):
             if not clients:
                 node.logs.clear()
                 continue
+            now = time.monotonic()
+            for k, t in node.us_time.items():  # 超過 1 秒沒更新就當作沒有資料
+                if now - t > 1.0:
+                    node.state['us'][k] = None
             msgs = [json.dumps({'t': 'tel', **node.state})]
             while node.logs:
                 msgs.append(json.dumps({'t': 'log', 'msg': node.logs.pop(0)}))

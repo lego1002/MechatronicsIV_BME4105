@@ -9,39 +9,50 @@
 #define I2C_HZ        100000  // 杜邦線＋弱上拉，400kHz 不穩
 #define IMU_YAW_SIGN  (+1)    // 晶片正面朝上：逆時針（左轉）為正。裝反了改成 -1
 
-// ---- TB6612FNG ----（v2.2 洞洞板，2026-11-20 換新板＋UNO 後的接線）
-// PWMA = D9、PWMB = D10 都是 Timer1 硬體 PWM；開機時把 Timer1 改成 31kHz（MOTOR_PWM_31K），馬達不會嘯叫
-#define PIN_PWMA  9    // 右馬達（A 通道，接洞洞板右馬達端子）
-#define PIN_PWMB  10   // 左馬達（B 通道）
-#define MOTOR_SWAP_LR  1  // 1 = A 通道接右馬達、B 通道接左馬達
-#define MOTOR_PWM_31K  1  // 1 = Timer1 不除頻（phase-correct 8-bit ≈ 31.4kHz）；0 = Arduino 預設 490Hz
-#define PIN_AIN1  A3
-#define PIN_AIN2  A2
-#define PIN_BIN1  A1   // 新板還沒確認方向：輪子反轉就把這兩個對調（或對調馬達線）
-#define PIN_BIN2  A0
-#define PIN_STBY  8    // v2 板 STBY 接 D8，開機拉高致能
-// ---- 吸塵風扇 ----
-// F 指令同時切換下面兩個輸出，哪台車接哪一種都能用；沒接的設成 -1
-// (1) v2.2 洞洞板的 IRLZ44N MOSFET 低側開關：D5 → 220Ω → 閘極，10kΩ 下拉，高電位 = 風扇轉
-#define PIN_VACUUM       5
-#define VACUUM_ON_LEVEL  HIGH
-// (2) 繼電器模組（JQC-3FF-S-Z，風扇接 COM/NO）：IN 接 D12，VCC/GND 接 UNO 5V/GND。
-//     舊車實測低電位才吸合（2026-11-06）；換成高電位觸發的模組就改成 HIGH
-#define PIN_VACUUM_RELAY       12
+// ---- L298N ----（2026-12-02 使用者給的接線）
+// ENA = D9、ENB = D10 是 Timer1 硬體 PWM（Arduino 預設 490Hz）；L298N 的跳線帽 ENA/ENB 要拔掉。
+#define PIN_PWMA  9    // ENA：右馬達（A 通道）
+#define PIN_PWMB  10   // ENB：左馬達（B 通道）
+#define MOTOR_SWAP_LR  1  // 1 = A 通道接右馬達、B 通道接左馬達（還沒確認，用 imu_motor_test.sh 測）
+#define MOTOR_PWM_31K  0  // L298N 開關速度慢，31kHz 會發熱、低速沒力，用預設 490Hz
+#define PIN_AIN1  A0   // IN1   方向還沒確認：輪子反轉就把同一組的兩個對調（或對調馬達線）
+#define PIN_AIN2  A1   // IN2
+#define PIN_BIN1  A2   // IN3
+#define PIN_BIN2  A3   // IN4
+#define PIN_STBY  -1   // L298N 沒有 STBY
+#define PIN_LED   LED_BUILTIN  // D13
+// ---- 吸塵風扇（D4184 MOSFET 模組）----
+// D5（2026-12-03 實測確認：F 1/F 0 風扇跟著開關）。Timer0 硬體 PWM 976Hz，可以軟啟動
+// F 1 時工作週期在 VACUUM_SOFTSTART_MS 內從 0 拉到 100%，起動電流不會把電池電壓拉垮；F 0 立刻關
+#define PIN_VACUUM          5
+#define VACUUM_ON_LEVEL     HIGH
+#define VACUUM_SOFTSTART_MS 800
+#define PIN_VACUUM_RELAY       -1  // 不用繼電器
 #define VACUUM_RELAY_ON_LEVEL  LOW
 // ---- 相機搖臂伺服馬達（SG90／MG90S，180 度）----
 // 用 Timer2 中斷產生 50Hz 脈衝（不用 Arduino 的 Servo.h：它佔 Timer1，會讓 D9/D10 的馬達 PWM 失效）。
-// Timer2 只有 tone() 會用到，這個韌體沒用 tone()。因此 D3/D11 不能 analogWrite（D3 是超音波 ECHO、D11 是伺服，都只當數位腳用，沒影響）
-// 伺服電源接 Mini560 的 5V 輸出（洞洞板 S9/S12），不要接 UNO 的 5V
-// 2026-11-20 從 D12 移到 D11（D12 改接吸塵器繼電器）
+// Timer2 只有 tone() 會用到，這個韌體沒用 tone()。因此 D3/D11 不能 analogWrite（D3 是右超音波 ECHO、D11 是伺服，都只當數位腳用，沒影響）
+// 伺服電源接 XL4015 的 5.1V，不要接 UNO 的 5V
+// ⚠ 腳位是暫定的：使用者還沒說伺服接哪，先放 D11（只當數位腳用）
 #define PIN_CAM_SERVO     11
 #define CAM_SERVO_MIN_US  500    // 0 度的脈寬
 #define CAM_SERVO_MAX_US  2400   // 180 度的脈寬（MG90S 規格約 500~2400µs；SG90 若轉不到底可改 1000/2000）
 #define CAM_SERVO_DPS     150    // 轉動速度上限（度/秒），慢一點畫面不會晃、也不會瞬間抽大電流
-// ---- 保留（韌體還沒實作）----
-// 前超音波 TRIG/ECHO = D4/D2、右超音波 TRIG/ECHO = D7/D3
-// 電池分壓（10k/3.3k）接在 Nano 的 A6；UNO 沒有 A6，換 UNO 後暫時讀不到電池電壓
-// D6、D13（板載 LED）其餘空著
+// ---- 超音波 HC-SR04 ×3（前、左、右）----
+// ECHO 用 pin-change 中斷量脈寬（D2/D3/D6 都在 PCINT2），三顆輪流觸發，避免互相收到對方的回波
+#define PIN_US_F_TRIG  8   // 12-03 使用者確認實際接線：前 D8/D6、左 D4/D2（原本前左寫反）
+#define PIN_US_F_ECHO  6
+#define PIN_US_L_TRIG  4
+#define PIN_US_L_ECHO  2
+#define PIN_US_R_TRIG  7
+#define PIN_US_R_ECHO  3
+#define US_PERIOD_MS   30    // 每 30ms 觸發下一顆（順序見 main.cpp usSeq：前 60ms、右 90ms、左 180ms）；也是等回波的上限（30ms ≈ 5m 來回）
+#define US_MAX_CM      400   // 超過當作沒回波（-1）
+// ---- 蜂鳴器：改接 Pi 的 GPIO17，不經過 UNO ----
+// ---- 電池電壓：v3 不裝電壓感測模組 ----
+#define PIN_VBAT     -1
+#define VBAT_SCALE   1.0f
+#define VBAT_VREF_MV 5000
 
 #else
 // ================= STM32 Nucleo-L432KC =================
@@ -71,6 +82,12 @@
 #define VACUUM_ON_LEVEL  HIGH
 #define PIN_CAM_SERVO    -1     // Nucleo 沒接相機搖臂
 #define CAM_SERVO_DPS    150
+#define PIN_VBAT         -1
+#define VBAT_SCALE       1.0f
+#define VBAT_VREF_MV     3300
+#define PIN_LED          LED_BUILTIN
+#define PIN_US_F_TRIG    -1     // Nucleo 沒接超音波
+#define VACUUM_SOFTSTART_MS 0
 #endif
 
 #define CMD_TIMEOUT_MS   300    // 超過這麼久沒收到指令就停車

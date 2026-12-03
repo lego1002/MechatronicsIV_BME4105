@@ -5,7 +5,16 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
 
 - **Midterm 11/13**: remote teleop over the video stream: vacuum paper scraps in a 3m×3m arena, then exit.
 - **Final 12/11**: autonomous run plus a teleop retake. **No wheel encoders.** Only MPU6050 yaw, 2× HC-SR04 (front and right) and the camera.
-  Speed score (65) > suction score (32). Route plan: wall-following clockwise, see `docs/architecture.md` §3.
+  Speed score (65) > suction score (32). Route plan: `docs/architecture.md` §3 + `docs/route.svg` (from `docs/route_svg.py`).
+  **2026-12-03 user decision: final run uses only front/left/right HC-SR04, no IMU, fan always on** (so the route
+  never enters TR). Nozzle 3.5 cm wide, center 5 cm behind the front sensor (was 3.5, corrected 12-03) and 7.5 cm in from the right one;
+  user wants the row nearest the wall → right setpoint 8 cm, corner stop front 7.5 cm. Turns = spin until the reference
+  sensor hits its minimum. a=b=c=8 cm, front/right clearance 3 cm (user, 12-03).
+  **`vacuum_mission` written 2026-12-03, only run in a simulator** (no test on the car, user's call): menu key 3
+  start/stop, params in `ros2_ws/src/vacuum_mission/config/mission.yaml`. User said no speed estimation (exit is timed).
+  **2026-12-04 car tests (stage 1 single wall, `docs/v3/循牆驗證.md`):** not passing yet. Car drifts left on its own
+  (wheel asymmetry), so `ang_trim` −0.015 was added and `wall_kd` went 0.004 → 0.012; untested. After each run the user
+  says "跑完了": read `ros2_ws/log/mission_trace.csv` + `./ros2_ws/check_trace.py` yourself and log it in `docs/v3/測試紀錄.md`.
 
 ## Conventions
 
@@ -30,7 +39,12 @@ shared source of truth between that Claude, this agent and the teammates:
   new impeller P12 + sealed lid P11 because the old impeller was upside down and the lid was open, v2.2 P1/P6/P7 reused).
 - `docs/v3/腳位與接線.md`: **v3 pin map** (each device's pins grouped on one connector; L298N on D8–D13, fan D6,
   servo D7, 4× HC-SR04 on D2/D3, D4/D5, A0/A1, A2/A3, buzzer moved to Pi GPIO17) and the `config.h` changes to make
-  **once the v3 board exists**. Until then the firmware stays on the v2.2 pins below. Don't change pins before the user says the v3 board is wired.
+  **once the v3 board exists**. **2026-12-02: the real wiring differs from that plan (user's numbers):** L298N ENA/ENB
+  D9/D10 (490Hz), IN1–IN4 A0–A3, no STBY; 3× HC-SR04 front ECHO D6/TRIG D8, left ECHO D2/TRIG D4 (front/left swapped 12-03 per user), right ECHO D3/TRIG D7
+  (implemented: round-robin 30ms, PCINT echo timing, median of 3; `D` now has 7 fields, left cm appended last; bridge
+  publishes `sensor_msgs/Range` on `/range/{front,left,right}`; web page shows them in the stats panel). Fan D5 (confirmed 12-03: F toggles it) and servo
+  D11 (still **the agent's guess**, unconfirmed). LED D13 back. No VBAT. Flashed 12-03 (CH340 UNO: avrdude verify often fails, just reflash until it passes);
+  wheel direction: `motor_dir_test.sh` run once, result not reported yet. `firmware/README.md` is the source of truth for pins. The v2.2/TB6612 notes below are history.
 - `docs/v3/測試紀錄.md`: append hardware test results here (newest first) so the claude.ai side sees them too.
 - `docs/v3/組員任務.md`: task cards for teammates. `docs/v3/cad/`: plate DXFs and one STEP per printed part.
 If something in `docs/v3/` contradicts the notes below, the newer date wins.
@@ -41,12 +55,22 @@ If something in `docs/v3/` contradicts the notes below, the newer date wins.
   PlatformIO board `nanoatmega328new`). It shows up as `/dev/ttyUSB0`
   (`/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A5069RR4-if00-port0`). The Nucleo code is kept and still builds.
 - **2026-11-13: Nano died, replaced by an Arduino UNO clone** (CH340, `/dev/ttyUSB0`, by-id `usb-1a86_USB2.0-Serial-if00-port0`). Same chip and same pin numbers, so `config.h` is shared. PlatformIO env `uno` is now the default (`./flash.sh` = uno, `./flash.sh nano` for a Nano). `brltty` was removed (it grabbed the CH340). First boot on UNO: firmware OK, I²C lines pulled high, but the scan finds no device (check SDA/SCL swap, GND).
-- **2026-11-20: new Pi + new Arduino UNO, camera-tilt servo added.** MG90S (metal gear, 180°) on **D9**, driven by
-  Timer2 CTC ISR (not `Servo.h`: that takes Timer1, which D7's soft PWM uses; so D3/D11 can't `analogWrite` now).
+- **2026-11-20: new Pi + new Arduino UNO (FT232R, by-id `usb-FTDI_FT232R_USB_UART_A50285BI`), new wiring from the user:**
+  PWMA=D9, PWMB=D10 (both Timer1 HW PWM, no soft PWM now), AIN1/AIN2=A3/A2, BIN1/BIN2=A1/A0, STBY=D8 (driven HIGH),
+  vacuum switch D12. `MOTOR_SWAP_LR` 1 kept from the old board, unverified: run `motor_dir_test.sh` (wheels lifted).
+  The older Nano/perfboard wiring notes below are history. avrdude once failed verify (mismatch at 0x0ee7); reflashing passed 3/3.
+  Camera-tilt servo MG90S (metal gear, 180°) on **D4**, driven by
+  Timer2 CTC ISR (not `Servo.h`: that takes Timer1, which drives D9/D10 motor PWM; so D3/D11 can't `analogWrite` now).
   Serial `C <0..180|-1>`, rate-limited 150°/s, no pulses until the first `C`. Bridge `/camera/tilt_cmd` → `C`,
   resent on connect and `L boot`; web page has presets 巡航/看紙片/看紅點 (keys 1/2/3, R/V ±5°, "存成模式" saves to
   `ros2_ws/camera_presets.json`, gitignored; defaults 90/60/120 are guesses, user must calibrate). Servo pin was
-  proposed by the agent (user didn't object); flashing/servo not yet tested on hardware (UNO wasn't plugged in).
+  chosen by the agent. Flashed; firmware answers `C` correctly; physical servo motion not yet confirmed by the user.
+  Paper-mode guide overlay (web): red lines = nozzle sweep projected with a pinhole model (camera height `h` cm,
+  down-tilt `tilt` at the paper preset, servo `sign`, HFOV `fov`, nozzle `w`/`off` mm; 640x480 stream assumed
+  contain-fit in the iframe), shown only when the last chosen preset is 看紙片; params in the page's 吸嘴線設定,
+  saved under `guide` in `camera_presets.json`. Initial values (20mm, 10cm, 15°) are the user's rough numbers; they will tune.
+  Midterm venue Wi-Fi is bad, so the user will use a phone hotspot (saved NM connection `0.0.0.0.`; setting its psk/priority
+  needs sudo, which the agent doesn't have).
   **Not installed yet: IMU and ultrasonics. The vacuum MOSFET is broken, so the fan is always on** (`F` does nothing).
   User said these don't matter for the 11/21 midterm; fix after. Expect `D` status 2 (IMU error) on the page.
 - **2026-11-20 (later): v2.2 perfboard + UNO, ALL pins changed** (designed in the user's claude.ai project; motors
@@ -65,7 +89,7 @@ If something in `docs/v3/` contradicts the notes below, the newer date wins.
 - Camera: Logitech C310 on the Pi.
 - **Nano wiring confirmed by the user (2026-10-17, soldered perfboard)**, see `firmware/src/config.h`:
   PWMA = D6 = right motor, PWMB = D7 = left motor (`MOTOR_SWAP_LR`, swapped 2026-11-05) (D6: Timer0 HW PWM, 976Hz; D7 **no HW PWM** → Timer1 ISR soft PWM, 976Hz; D9/D10 can't be PWM now),
-  AIN1/AIN2 = A3/A2, BIN1/BIN2 = A0/A1 (swapped 2026-11-12, left wheel was reversed), STBY = 3.3V, MPU6050 SDA/SCL = A4/A5, vacuum relay (JQC-3FF-S-Z, on NO, `VACUUM_ON_LEVEL` LOW) = **D12** (moved from D8 on 2026-11-13: D8 was shorted to A5/SCL on the perfboard; D8 now unused, left as INPUT). Camera servo = D9 (2026-11-20). 2026-11-06: closing the page turned the vacuum on, proving D8 LOW = running, so the level is now LOW and the label inversion in `showVacuum` is gone. Vacuum log lines from before this fix are inverted. Free: D2–D5, D10–D11.
+  AIN1/AIN2 = A3/A2, BIN1/BIN2 = A0/A1 (swapped 2026-11-12, left wheel was reversed), STBY = 3.3V, MPU6050 SDA/SCL = A4/A5, vacuum relay (JQC-3FF-S-Z, on NO, `VACUUM_ON_LEVEL` LOW) = **D12** (moved from D8 on 2026-11-13: D8 was shorted to A5/SCL on the perfboard; D8 now unused, left as INPUT). 2026-11-06: closing the page turned the vacuum on, proving D8 LOW = running, so the level is now LOW and the label inversion in `showVacuum` is gone. Vacuum log lines from before this fix are inverted. Free: D2–D5, D10–D11.
 - 2026-10-17: IMU still not detected: boot log `L i2c idle SDA=0 SCL=0 ext-pullup=NO` means the GY-521 isn't powered or
   isn't reaching A4/A5. Motors not yet observed spinning (needs the user watching, wheels lifted).
 - 2026-10-17 `imu_motor_test.sh` (motors on the bench, not on the chassis): ramp off → gyro spikes up to 14°/s on abrupt
@@ -112,7 +136,8 @@ If something in `docs/v3/` contradicts the notes below, the newer date wins.
 | `ros2_ws/vacuum_bridge` | ✅ | serial ↔ ROS topics; `/cmd_vel` −1..1 scaled to ±255 `V` cmds at 20Hz; ping every 1s → `/mcu/rtt_ms`; `/vacuum/cmd` → `F`, firmware's `L vacuum on/off` → `/vacuum/state`; `/camera/tilt_cmd` → `C`, `L cam N` → `/camera/tilt` |
 | `ros2_ws/vacuum_teleop` | ✅ | web page + WebSocket on `:8080` (camera background, yaw tape, joystick, `teleop_twist_keyboard` key layout held to move, Q/Z or +/− W/X E/C speed, K or space = stop, 0 = zero, button/F = vacuum relay, camera tilt panel: presets 1/2/3, R/V ±5°) |
 | `ros2_ws/vacuum_bringup` | ✅ | `teleop.launch.py` |
-| localization / mission / vision | ❌ not started | planned packages `vacuum_localization`, `vacuum_mission`, `vacuum_vision` (red circle, 20cm) |
+| `ros2_ws/vacuum_mission` | 🚧 | autonomous route (ultrasonic only), idle until `start` on `/mission/cmd` or UDP 127.0.0.1:9911; teleop stops it on manual drive/stop and no longer publishes zero `/cmd_vel` while idle |
+| vision | ❌ not started | red circle, 20cm |
 
 ## Commands
 
@@ -168,6 +193,10 @@ Devlogs go in `docs/devlog/YYYY-MM-DD.md` (Traditional Chinese).
 
 - **After the 11/21 midterm:** replace the vacuum MOSFET (fan stuck on), install IMU + 2× HC-SR04, calibrate the
   camera-tilt presets on the real arm.
+- **Battery voltage (on hold, user's call):** user wired it to **A6** (this UNO clone is TQFP, has A6). Firmware reads it and
+  appends mV as the 6th `D` field (`VBAT_SCALE` 3.0 is a guess). First reading was ADC 1023 (≥5V, saturated): either
+  no divider (battery straight into A6, which is dangerous) or the ratio is too small. Ask the user for the resistor values +
+  cell count, then: fix `VBAT_SCALE`, bridge `/battery/voltage` + a file for `menu.sh`, show on the web page with a low warning.
 
 0. **In progress (2026-11-13):** user is soldering the vacuum relay off the perfboard: IN → Nano **D12** header, VCC/GND
    straight to Nano 5V/GND headers. Then set `PIN_VACUUM 12` in `config.h` (keep D8 as INPUT), flash, rerun the fan

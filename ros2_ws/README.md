@@ -37,7 +37,7 @@ WebSocket 另外要帶伺服器每次啟動產生的 token（登入後塞在網�
 | `vacuum_teleop` | 網頁遙控（同一個 port 提供網頁和 WebSocket） | ✅ |
 | `vacuum_bringup` | launch 檔（`teleop.launch.py`） | ✅ |
 | `vacuum_localization` | 用 yaw＋超音波估計位置 | 🚧 |
-| `vacuum_mission` | 任務狀態機 | 🚧 |
+| `vacuum_mission` | 自走任務（只用超音波；menu.sh 按 3 開始/停止，參數在 `config/mission.yaml`，說明見 docs/architecture.md §3；跑完 `./check_trace.py` 檢查 trace，驗證流程見 docs/v3/循牆驗證.md） | 🚧 循牆實車測試中 |
 | `vacuum_vision` | 紅色圓形偵測 | 🚧 |
 
 ## Topic

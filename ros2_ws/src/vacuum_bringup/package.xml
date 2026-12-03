@@ -9,6 +9,7 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>vacuum_bridge</exec_depend>
   <exec_depend>vacuum_teleop</exec_depend>
+  <exec_depend>vacuum_mission</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

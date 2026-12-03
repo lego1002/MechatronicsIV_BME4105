@@ -17,6 +17,10 @@ stream_up() { pgrep -x mediamtx >/dev/null; }
 ros_up()    { docker ps -q -f name=^vacuum-ros2$ 2>/dev/null | grep -q .; }
 cam_dev()   { ls /dev/v4l/by-id/usb-046d_081b_*-video-index0 2>/dev/null | head -1; }
 mcu_dev()   { ls /dev/serial/by-id/usb-FTDI_* /dev/serial/by-id/usb-1a86_* /dev/serial/by-id/usb-Arduino* /dev/serial/by-id/usb-STMicroelectronics_* 2>/dev/null | head -1; }
+# 自走任務（vacuum_mission 節點，跟 ROS2 一起啟動、平常待命）：狀態檔由節點寫，指令走 UDP
+MISSION_STATE=ros2_ws/log/mission_state
+mission_state() { ros_up && cat "$MISSION_STATE" 2>/dev/null; }
+mission_send()  { printf '%s' "$1" > /dev/udp/127.0.0.1/9911; }
 # 串流有沒有真的在出畫面（MediaMTX API 的 ready 欄位）
 stream_ready() { curl -s -m 1 127.0.0.1:9997/v3/paths/get/cam 2>/dev/null | grep -q '"ready":true'; }
 
@@ -32,6 +36,18 @@ power_line() {
   else echo "${G}正常${N}（開機後 0 次低電壓）"; fi
 }
 
+mission_line() {
+  local m; m=$(mission_state)
+  if ! ros_up; then echo "${R}○ ROS2 沒開${N}"
+  elif [ -z "$m" ]; then echo "${Y}○ 還沒啟動（ROS2 剛開，等一下）${N}"
+  else case "$m" in
+    running*) echo "${G}${B}● 執行中${N} ${m#running }   ${B}空白鍵${N} 緊急停止" ;;
+    idle)     echo "${R}○ 待命${N}" ;;
+    done*)    echo "${R}○ 待命${N}（上次完成 ${m#done }）" ;;
+    *)        echo "${R}○ 待命${N}（上次：${Y}${m}${N}）" ;;
+  esac; fi
+}
+
 status() {
   local s r cam mcu temp
   stream_up && s=$(on) || s=$(off)
@@ -43,6 +59,7 @@ status() {
   echo "${B}══ 吸塵車 $(hostname)  $IP  更新於 $(date +%H:%M:%S) ══${N}"
   echo "  1) 影像串流 (MediaMTX)       $s"
   echo "  2) ROS2 bridge + 網頁遙控     $r"
+  echo "  3) 自走程式（開始／停止）     $(mission_line)"
   echo
   echo "  攝影機 C310   $cam"
   echo "  Arduino Nano  $mcu"
@@ -54,16 +71,52 @@ status() {
   if [ -z "$IP" ]; then
     echo "  ${R}找不到區網 IP（Wi-Fi 沒連上？）${N}"
   else
+    local mdns=$(timeout 1 avahi-resolve -4 -n "$(hostname).local" 2>/dev/null | awk '{print $2}')
     ros_up && echo "  ${G}${B}遙控   http://$IP:8080${N}   密碼 $(cat ros2_ws/teleop_password 2>/dev/null)（影像已內嵌）" \
            || echo "  遙控   http://$IP:8080   ${R}（ROS2 沒開，按 2）${N}"
     stream_up && echo "  串流   http://$IP:8889/cam   （只看影像）" \
               || echo "  串流   http://$IP:8889/cam   ${R}（串流沒開，按 1）${N}"
-    echo "  ${Y}不要用 Tailscale 的 100.x 網址，影像會卡${N}"
+    # mDNS 名稱：解析到 Wi-Fi IP 才顯示（avahi 預設可能先回 docker0 的 172.17.0.1，那樣就不能用）
+    [ "$mdns" = "$IP" ] && echo "  或     http://$(hostname).local:8080   （IP 換了也能用；部分 Android 不支援 .local）"
+    echo "  ${Y}不要用 Tailscale 的 100.x 網址，影像會卡${N}   按 ${B}c${N} 顯示手機掃描用的 QR code"
   fi
+}
+
+# 遙控網址的 QR code（用 vacuum-ros2 映像裡的 qrcode 套件產生，依 IP 快取在 logs/）
+show_qr() {
+  [ -n "$IP" ] || { echo "沒有區網 IP"; return; }
+  local url="http://$IP:8080" f="logs/qr-$IP.txt"
+  if [ ! -s "$f" ]; then
+    mkdir -p logs
+    docker run --rm vacuum-ros2 python3 -c "import qrcode,sys; q=qrcode.QRCode(border=2); q.add_data(sys.argv[1]); q.print_ascii(invert=True)" "$url" > "$f" 2>/dev/null \
+      || { rm -f "$f"; echo "產生 QR code 失敗（vacuum-ros2 映像要重建：docker build -t vacuum-ros2 docker/ros2）"; return; }
+  fi
+  clear; cat "$f"
+  echo "  手機連 Wi-Fi「${SSID:-?}」後掃描：$url   密碼 $(cat ros2_ws/teleop_password 2>/dev/null)"
 }
 
 toggle_stream() {
   if stream_up; then ./stream/stop.sh; else ./stream/start.sh -d; fi
+}
+toggle_mission() {
+  local m ans; m=$(mission_state)
+  if ! ros_up; then echo "ROS2 沒開，先按 2"; return; fi
+  case "$m" in
+    running*) mission_send stop; echo "已送出停止" ;;
+    "") echo "自走節點還沒啟動（ROS2 剛開的話等 10–30 秒）" ;;
+    *)
+      echo "車子放在入口 (0,150) 朝東、輪子著地、風扇會自動開。"
+      echo "循牆測試：車子右邊貼牆（約 8 cm）朝前放好，輸入 w（或 w 秒數，預設 30 秒）。"
+      read -r -p "Enter = 從第 1 步開始，輸入數字 = 從那一步開始（分段測試），w = 循牆測試，其他 = 取消：" ans
+      if [ -z "$ans" ]; then mission_send start
+      elif [[ "$ans" =~ ^[0-9]+$ ]]; then mission_send "start $ans"
+      elif [[ "$ans" =~ ^w\ *([0-9]*)$ ]]; then mission_send "wall ${BASH_REMATCH[1]}"
+      else echo "取消"; return; fi
+      sleep 1
+      m=$(mission_state)
+      case "$m" in running*) echo "${G}已開始：${m#running }${N}" ;;
+                   *) echo "${R}沒有開始：$m${N}（按 l 看 ROS2 log）" ;; esac ;;
+  esac
 }
 toggle_ros() {
   if ros_up; then
@@ -82,7 +135,7 @@ toggle_ros() {
 # 不然一直 clear 會讓人選不到/點不了網址
 snapshot() {
   IP=$(./stream/lanip.sh); SSID=$(iwgetid -r 2>/dev/null)
-  echo "$(stream_up && echo 1)$(stream_ready && echo r)$(ros_up && echo 1) $(cam_dev) $(mcu_dev) $IP $SSID $(power_line)"
+  echo "$(stream_up && echo 1)$(stream_ready && echo r)$(ros_up && echo 1) $(cam_dev) $(mcu_dev) $IP $SSID $(power_line) $(mission_state | sed 's/ [0-9]*s$//')"
 }
 last=
 while true; do
@@ -90,16 +143,18 @@ while true; do
   clear
   status
   echo
-  echo "${B}  1/2${N} 開關服務   ${B}a${N} 全開   ${B}x${N} 全關   ${B}l${N} ROS2 log   ${B}s${N} 串流 log   ${B}m${N} Nano 輸出 5 秒   ${B}h${N} 健康紀錄"
+  echo "${B}  1/2${N} 開關服務   ${B}3${N} 自走開始/停止   ${B}a${N} 全開   ${B}x${N} 全關   ${B}l${N} ROS2 log   ${B}s${N} 串流 log   ${B}m${N} Nano 輸出 5 秒   ${B}h${N} 健康紀錄   ${B}c${N} QR code"
   echo "  ${B}Enter${N} 重新整理（狀態有變才會自動更新）   ${B}q${N} 離開（服務會繼續跑）"
   # 每 3 秒偷看一次狀態，有變才跳出去重畫
   k=
-  while ! read -rsn1 -t 3 k; do [ "$(snapshot)" != "$last" ] && break; done
+  while ! IFS= read -rsn1 -t 3 k; do [ "$(snapshot)" != "$last" ] && break; done
   [ -z "$k" ] && continue
   echo
   case "$k" in
     1) toggle_stream ;;
     2) toggle_ros ;;
+    3) toggle_mission ;;
+    " ") mission_send stop 2>/dev/null; echo "已送出自走停止" ;;
     a) stream_up || ./stream/start.sh -d; ros_up || toggle_ros ;;
     x) stream_up && ./stream/stop.sh; ros_up && toggle_ros ;;
     l) if ros_up; then echo "（Ctrl+C 回選單）"; trap : INT; docker logs -f --tail 40 vacuum-ros2; trap - INT
@@ -108,6 +163,7 @@ while true; do
     m) if ros_up; then echo "ROS2 正在用序列埠，先按 2 關掉它"
        else ./firmware/monitor.sh 5; fi ;;
     h) ./health.sh report; echo; tail -n 15 logs/health.log ;;
+    c) show_qr; read -rsn1 -p "（按任意鍵回選單）" _; continue ;;
     q) exit 0 ;;
     *) continue ;;
   esac

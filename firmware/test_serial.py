@@ -39,7 +39,7 @@ check('reset cause other', 'L reset cause: other' in boot)
 
 d = [l for l in lines(1.0) if l.startswith('D ')]
 check('D rate ~50Hz', 40 <= len(d) <= 55, f'{len(d)} lines/s')
-check('D format', all(len(l.split()) == 6 for l in d), d[0] if d else '')
+check('D format', all(len(l.split()) == 8 for l in d), d[0] if d else '')
 
 rtts = []
 for i in range(10):

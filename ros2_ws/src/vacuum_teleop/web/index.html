@@ -18,6 +18,12 @@
   #car { width: 40px; height: 40px; }
   #rate { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   #stats { top: 10px; left: 10px; font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+  #sonar { display: grid; grid-template-columns: repeat(3, 4.2em); grid-template-rows: auto auto; align-items: center;
+           justify-items: center; margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.2); }
+  #sonar b { font-size: 15px; }
+  #sonar .car { width: 22px; height: 30px; border: 2px solid var(--dim); border-radius: 5px 5px 3px 3px; position: relative; }
+  #sonar .car::before { content: ''; position: absolute; left: 50%; top: 3px; margin-left: -4px;
+                        border: 4px solid transparent; border-bottom: 6px solid var(--dim); border-top: 0; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--bad); margin-right: 5px; }
   #log { bottom: 10px; left: 50%; transform: translateX(-50%); font-size: 12px; max-width: calc(100% - 32px);
          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity .3s; }
@@ -43,6 +49,11 @@
   #cam button.cur { background: var(--ok); color: #000; font-weight: 700; }
   #cam.saving [data-preset] { outline: 2px dashed var(--warn); }
   #camSave.on { background: var(--warn); color: #000; }
+  #guide { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #guideCfg { display: none; font-size: 13px; gap: 4px 8px; grid-template-columns: auto 64px; align-items: center; }
+  #guideCfg.open { display: grid; }
+  #guideCfg input, #guideCfg select { font: inherit; width: 64px; padding: 3px 4px; border-radius: 6px; border: 0; }
+  #guideCfg .hint { grid-column: 1 / 3; color: var(--dim); font-size: 11px; line-height: 1.4; }
   #camTxt { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; min-width: 4ch; text-align: right; }
   @media (hover: none) { #help { display: none; } }
   @media (max-width: 520px) { #stats { top: auto; bottom: 200px; } }
@@ -69,7 +80,14 @@
   <div>網頁↔Pi：<span id="rttWeb">--</span> ms</div>
   <div>Pi↔Nano：<span id="rttMcu">--</span> ms</div>
   <div id="cmdTxt">指令：0 / 0</div>
+  <div id="misTxt" title="自走任務狀態（menu.sh 按 3 開始/停止；網頁推搖桿或按停止也會停）">自走：--</div>
+  <div id="sonar" title="超音波距離（cm）。— = 沒回波（太遠或沒接），-- = 沒有資料">
+    <span></span><b id="usFront">--</b><span></span>
+    <b id="usLeft">--</b><span class="car"></span><b id="usRight">--</b>
+  </div>
 </div>
+
+<canvas id="guide"></canvas>
 
 <div id="cam" class="panel">
   <div class="row">相機搖臂 <span style="flex:1"></span><b id="camTxt">--</b></div>
@@ -82,6 +100,16 @@
     <button data-cam="-5" title="快捷鍵 V">−5°</button>
     <button data-cam="5" title="快捷鍵 R">+5°</button>
     <button id="camSave" title="按這個，再按一個模式：把目前角度存成那個模式">存成模式</button>
+  </div>
+  <div class="row"><button id="guideBtn" title="看紙片模式畫面上的紅線：吸嘴會掃過的範圍">吸嘴線設定 ▾</button></div>
+  <div id="guideCfg">
+    <label for="g_w">吸嘴寬度 mm</label><input id="g_w" type="number" step="1">
+    <label for="g_off">吸嘴左右偏移 mm（+右）</label><input id="g_off" type="number" step="1">
+    <label for="g_h">鏡頭離地 cm</label><input id="g_h" type="number" step="0.5">
+    <label for="g_tilt">看紙片時俯角 °</label><input id="g_tilt" type="number" step="1">
+    <label for="g_fov">鏡頭水平視角 °</label><input id="g_fov" type="number" step="1">
+    <label for="g_sign">舵機角度變大時鏡頭</label><select id="g_sign"><option value="1">往上</option><option value="-1">往下</option></select>
+    <div class="hint">刻度是離鏡頭正下方的地面距離。拿尺放地上對刻度：遠近對不上調俯角，線太寬太窄調離地高度／視角。存在 Pi 上，所有人共用。</div>
   </div>
 </div>
 
@@ -162,7 +190,20 @@ function showTelemetry(m) {
   accMs = m.acc;
   $('accTxt').textContent = m.acc == null ? '--' : (m.acc / 1000).toFixed(1) + 's';
   showCam(m);
+  showSonar(m.us);
+  $('misTxt').textContent = '自走：' + (m.mis || '--');
+  tel = m;
+  if (!guideEditing) fillGuideCfg(m.guide);
+  drawGuide();
   drawTape();
+}
+// 超音波：cm；-1 = 沒回波，null = 沒資料。越近越紅
+function showSonar(us) {
+  for (const [k, id] of [['front', 'usFront'], ['left', 'usLeft'], ['right', 'usRight']]) {
+    const cm = us ? us[k] : null, el = $(id);
+    el.textContent = cm == null ? '--' : cm < 0 ? '—' : cm + ' cm';
+    el.style.color = cm == null || cm < 0 ? 'var(--dim)' : cm < 10 ? 'var(--bad)' : cm < 25 ? 'var(--warn)' : 'var(--fg)';
+  }
 }
 // 按鈕只顯示韌體回報的實際狀態，不是按下去就算數
 let vacOn = false;
@@ -223,6 +264,69 @@ for (const b of document.querySelectorAll('[data-cam]')) b.onclick = () => camSt
 $('camSave').onclick = () => camSaveMode(!camSaving);
 const CAM_KEYS = { Digit1: 'cruise', Numpad1: 'cruise', Digit2: 'paper', Numpad2: 'paper', Digit3: 'red', Numpad3: 'red' };
 
+// ---------- 吸嘴參考線（只在看紙片模式顯示）----------
+// 針孔相機模型：鏡頭離地 h、往下俯角 θ。地面點（X 右、Y 前，mm）投影到畫面：
+//   zc = Y·cosθ + h·sinθ（深度），yc = h·cosθ − Y·sinθ（往下），u = cx + f·X/zc，v = cy + f·yc/zc
+// 影像是 640x480，在 iframe 裡等比例縮放置中（object-fit: contain）
+let tel = null, guideEditing = false;
+const VID_W = 640, VID_H = 480;
+const gcv = $('guide'), gctx = gcv.getContext('2d');
+function drawGuide() {
+  const dpr = window.devicePixelRatio || 1, W = innerWidth, H = innerHeight;
+  if (gcv.width !== W * dpr || gcv.height !== H * dpr) { gcv.width = W * dpr; gcv.height = H * dpr; }
+  gctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  gctx.clearRect(0, 0, W, H);
+  if (!tel || tel.camm !== 'paper' || !tel.guide) return;
+  const g = tel.guide;
+  const cur = tel.cam != null && tel.cam >= 0 ? tel.cam : tel.camt;
+  const tiltDeg = g.tilt - g.sign * (cur - tel.camp.paper);  // 微調角度時跟著變
+  const s = Math.min(W / VID_W, H / VID_H), vw = VID_W * s, vh = VID_H * s, x0 = (W - vw) / 2, y0 = (H - vh) / 2;
+  const f = (vw / 2) / Math.tan(g.fov * Math.PI / 360), cx = x0 + vw / 2, cy = y0 + vh / 2;
+  const th = tiltDeg * Math.PI / 180, sn = Math.sin(th), cs = Math.cos(th), hc = g.h * 10;
+  const proj = (X, Y) => { const zc = Y * cs + hc * sn; return [cx + f * X / zc, cy + f * (hc * cs - Y * sn) / zc]; };
+  const yMin = Math.max(0, (5 - hc * sn) / cs), yMax = 3000;
+  const xl = g.off - g.w / 2, xr = g.off + g.w / 2;
+  const a = proj(xl, yMin), b = proj(xl, yMax), c = proj(xr, yMax), d = proj(xr, yMin);
+  gctx.save();
+  gctx.beginPath(); gctx.rect(x0, y0, vw, vh); gctx.clip();
+  gctx.fillStyle = 'rgba(255,40,40,.15)';
+  gctx.beginPath(); gctx.moveTo(...a); gctx.lineTo(...b); gctx.lineTo(...c); gctx.lineTo(...d); gctx.fill();
+  gctx.strokeStyle = '#ff2828'; gctx.lineWidth = 3; gctx.shadowColor = '#000'; gctx.shadowBlur = 3;
+  gctx.beginPath(); gctx.moveTo(...a); gctx.lineTo(...b); gctx.moveTo(...d); gctx.lineTo(...c); gctx.stroke();
+  // 距離刻度
+  gctx.lineWidth = 2; gctx.font = '13px system-ui'; gctx.fillStyle = '#fff'; gctx.textBaseline = 'middle';
+  for (const cm of [5, 10, 15, 20, 30, 50, 100]) {
+    const Y = cm * 10;
+    if (Y < yMin) continue;
+    const [ul, v] = proj(xl, Y), [ur] = proj(xr, Y);
+    if (v < y0 || v > y0 + vh) continue;
+    gctx.beginPath(); gctx.moveTo(ul - 12, v); gctx.lineTo(ur + 12, v); gctx.stroke();
+    gctx.fillText(cm + 'cm', ur + 16, v);
+  }
+  gctx.restore();
+  gctx.font = '12px system-ui'; gctx.fillStyle = '#ff6b6b'; gctx.textBaseline = 'top';
+  gctx.fillText(`吸嘴 ${g.w}mm · 俯角 ${tiltDeg.toFixed(0)}° · 離地 ${g.h}cm`, x0 + 8, y0 + vh - 20);
+}
+window.addEventListener('resize', drawGuide);
+const G_KEYS = ['w', 'off', 'h', 'tilt', 'fov', 'sign'];
+function fillGuideCfg(g) { if (g) for (const k of G_KEYS) $('g_' + k).value = g[k]; }
+for (const k of G_KEYS) {
+  const el = $('g_' + k);
+  el.addEventListener('focus', () => guideEditing = true);
+  el.addEventListener('blur', () => guideEditing = false);
+  el.addEventListener('input', () => {
+    const v = parseFloat(el.value);
+    if (!isFinite(v) || !tel) return;
+    tel.guide = { ...tel.guide, [k]: v };  // 先在本機畫，伺服器存檔後遙測會再送回來
+    drawGuide();
+    send({ t: 'guide', cfg: { [k]: v } });
+  });
+}
+$('guideBtn').onclick = () => {
+  const open = $('guideCfg').classList.toggle('open');
+  $('guideBtn').textContent = open ? '吸嘴線設定 ▴' : '吸嘴線設定 ▾';
+};
+
 // ---------- 控制 ----------
 const keys = new Set();
 let joy = null;  // {v, w}，-1~1
@@ -262,8 +366,12 @@ setInterval(() => {
   $('cmdTxt').textContent = `指令：${c.v.toFixed(2)} / ${c.w.toFixed(2)}`;
 }, 50);
 
-function stop() { keys.clear(); joy = null; resetKnob(); send({ t: 'cmd', v: 0, w: 0 }); }
-$('stop').onclick = stop;
+// user = 真的按了停止（按鈕、K、空白鍵）→ 連自走一起停；分頁切走只停遙控
+function stop(user) {
+  keys.clear(); joy = null; resetKnob(); send({ t: 'cmd', v: 0, w: 0 });
+  if (user) send({ t: 'mission_stop' });
+}
+$('stop').onclick = () => stop(true);
 $('zero').onclick = () => send({ t: 'zero' });
 function toggleVacuum() { send({ t: 'vacuum', on: !vacOn }); }
 $('vac').onclick = toggleVacuum;
@@ -279,8 +387,9 @@ document.addEventListener('click', e => { const b = e.target.closest('button'); 
 
 window.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;  // 不要吃掉 Ctrl+R、Ctrl+C 這類瀏覽器快捷鍵
+  if (e.target.closest('input, select')) { if (e.code === 'Escape') e.target.blur(); return; }  // 在設定欄打字時不要控制車子
   const c = e.code;
-  if (c === 'Space' || c === 'KeyK') { stop(); e.preventDefault(); }
+  if (c === 'Space' || c === 'KeyK') { stop(true); e.preventDefault(); }
   else if (c === 'Digit0' || c === 'Numpad0') { if (!e.repeat) send({ t: 'zero' }); }
   else if (c === 'KeyF') { if (!e.repeat) toggleVacuum(); }
   else if (CAM_KEYS[c]) { if (!e.repeat) camPreset(CAM_KEYS[c]); }
