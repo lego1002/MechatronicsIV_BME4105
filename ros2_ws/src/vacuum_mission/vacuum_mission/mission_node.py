@@ -20,6 +20,7 @@
          ang = ang_trim + 積分 + head_kp × (想要 − rel)，限制在 ±head_ang_max
          右前沒回波、讀數 < min_valid，或兩顆差 > rear_swap_diff 而右後比較近 → 改用右後的距離
   斜向   前方超音波裝在右前角、朝前：車頭朝右牆 ≥ diag_deg 而前方 ≤ diag_front → 往左 diag_ang；
+         之後 diag_hold_s 秒內不准再朝牆（12-06：斜打時右側讀數跳成 90–150，又被拉回去撞牆）
          斜著碰到停車距離（Arduino 急煞）→ 原地左轉回平行再繼續沿牆（每段最多 diag_max 次）
   停車   沿牆時把停車距離交給 Arduino（/motor/front_guard → W），它看到前方 ≤ 就自己短路煞車並回報
          /motor/guard_stop；Pi 自己看到（前一筆也在附近，濾掉單筆跳值）也會送 /motor/brake
@@ -64,7 +65,7 @@ DEFAULTS = {
     'brake_lead': 5.0,       # 停車距離多抓這麼多（煞車後還會滑，12-05 實測 3.5–7.5 cm）
     'wall_kp_deg': 1.5,      # 離牆差 1 cm → 車頭朝牆／朝外幾度（連續，取代 12-06 前的 ±wall_tol 三段式）
     'approach_deg': 8.0,
-    'approach_far_deg': 15.0,
+    'approach_far_deg': 12.0,
     'far_band': 5.0,
     'far_confirm_s': 0.6,
     'wall_seen_max': 150.0,  # 右側比這個遠 = 沒看到牆（缺口），保持牆的方向直走
@@ -80,6 +81,8 @@ DEFAULTS = {
     'diag_deg': 10.0,
     'diag_ang': 0.05,
     'diag_max': 3,
+    'diag_hold_s': 1.5,      # 斜向右牆修正後這麼多秒內不准再朝牆（想要的角度 ≥ 0）
+    'close_agree': 3.0,      # 右前右後都 < min_valid 但差 ≤ 這個 → 真的貼牆，不當假讀數
     # 速度（/cmd_vel 比例，1 = PWM 255）
     'lin_max': 0.34,         # 12-05 實測：直走約 31 cm/s、沿牆 19–24 cm/s
     'back_speed': 0.34,      # 倒退約 22 cm/s
@@ -191,6 +194,7 @@ class Mission(Node):
         self.wall_ref = None      # 沿牆中：牆的方向（IMU 航向）
         self.hold_i = 0.0
         self.diag_state = 0
+        self.no_approach_until = 0.0
         self.side_src = ''
         self.dbg = {}             # trace 用：wall_d、rel、pair、want
         self.far_since = None
@@ -269,12 +273,14 @@ class Mission(Node):
         """沿牆用的距離 (cm 或 None, 'right'/'rear')。"""
         p = self.p
         r, q = self.median('right'), self.median('rear')
-        if r is not None and r < p.min_valid:
-            r = None
         if q is not None:
             q -= p.rear_offset
-            if q < p.min_valid:
-                q = None
+        # < min_valid 當假讀數，除非另一顆也差不多近（12-06：兩顆都讀 3–4 cm 是真的貼牆，當假的就一直擦牆）
+        both_close = r is not None and q is not None and abs(r - q) <= p.close_agree
+        if r is not None and r < p.min_valid and not both_close:
+            r = None
+        if q is not None and q < p.min_valid and not both_close:
+            q = None
         if r is None:
             return q, 'rear' if q is not None else ''
         if q is not None and r - q > p.rear_swap_diff:
@@ -369,6 +375,7 @@ class Mission(Node):
         self.wall_ref = self.seg_heading if (self.seg_heading is not None and self.imu_ok()) else self.heading()
         self.seg_heading = None
         self.diag_state = 0
+        self.no_approach_until = 0.0
         self.arm_guard(brake_at)
         t0 = t_prev = time.monotonic()
         far_since = None
@@ -418,6 +425,7 @@ class Mission(Node):
             rel = self.dbg.get('rel')
             if f is not None and f <= p.diag_front and rel is not None and rel <= -p.diag_deg:
                 self.diag_state = 1
+                self.no_approach_until = time.monotonic() + p.diag_hold_s
                 ang = max(ang, p.diag_ang)
             elif self.diag_state == 1:
                 self.diag_state = 0
@@ -452,6 +460,8 @@ class Mission(Node):
             want = -(p.approach_far_deg if now - self.far_since >= p.far_confirm_s else p.approach_deg)
         else:
             want = -clamp(p.wall_kp_deg * (d - p.wall_dist), -p.approach_deg, p.approach_deg)
+        if now < self.no_approach_until:
+            want = max(want, 0.0)  # 剛斜著快撞到：先不要再朝牆（斜打時右側讀數會跳成 90–150，看起來還很遠）
         self.dbg = {'wall_d': d, 'rel': rel, 'pair': self.pair_angle(), 'want': want}
         if rel is None:
             return p.ang_trim + self.hold_i  # 不知道車頭角度：直走

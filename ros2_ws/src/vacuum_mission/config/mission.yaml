@@ -16,7 +16,7 @@ mission:
     brake_lead: 5.0   # 停車距離多抓這麼多（Arduino 在 front_stop + 這個 煞車，煞完還會滑 3.5–7.5 cm）。停穩比目標近就加大
     wall_kp_deg: 1.5   # 離牆差 1 cm → 車頭朝牆／朝外幾度（連續，最多 approach_deg）。12-06 前是 ±8°／0 三段式 → 蛇行 ±12°、週期 3 s。還蛇行就減小，靠不回來就加大
     approach_deg: 8.0   # 離牆稍遠／稍近：車頭朝牆／朝外這麼多度
-    approach_far_deg: 15.0   # 離牆 > wall_dist + far_band 連續 far_confirm_s：朝牆 15° 靠回來
+    approach_far_deg: 12.0   # 12-06 第二次全程：15° 車頭衝到 −30°，右側斜打讀到 90–150、一路撞西牆 → 12
     far_band: 5.0
     far_confirm_s: 0.6
     wall_seen_max: 150.0   # 右側比這個遠 = 沒有牆（入口缺口），照牆的方向直走
@@ -34,6 +34,8 @@ mission:
     diag_deg: 10.0
     diag_ang: 0.05
     diag_max: 3
+    diag_hold_s: 1.5   # 斜向修正後這麼多秒內不准再朝牆
+    close_agree: 3.0   # 右前右後都 < min_valid 但彼此差 ≤ 這個 → 真的貼牆（12-06 兩顆都 3–4 cm）
     # ---- 速度 ----
     lin_max: 0.34   # 12-05 實測直走約 31 cm/s、沿牆 19–24 cm/s
     back_speed: 0.34   # 倒退約 22 cm/s

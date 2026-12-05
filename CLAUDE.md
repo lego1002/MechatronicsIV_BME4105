@@ -27,7 +27,9 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   wall direction corrected by the right pair (atan(diff/10)), `rear_offset` via `calib` (menu 3 → c), IMU turns with learned correction pulses.
   Offline sim only (scratchpad, lost on reboot). The vacuum-pio image had to be built on this Pi. First live check: right-front jumps 84 ↔ 4–8 cm.
   **2026-12-06 00:12 first full 14-step run** (logged in `docs/v3/測試紀錄.md`): all steps done, turns ±3°, corner stops 12–16 cm. Step 1 stopped after
-  40 cm on false front readings (fixed: `go_spread`, `go_vmax`); wall-follow snaked ±12° (3-level want → continuous `wall_kp_deg` 1.5). Both untested.
+  40 cm on false front readings (fixed: `go_spread`, `go_vmax`); wall-follow snaked ±12° (3-level want → continuous `wall_kp_deg` 1.5).
+  **00:20 2nd run**: both fixes work (steps 6/8/10 at 92–100% in band). Step 4 hit the west wall (started 48 cm out, far mode 15°, side
+  readings jump to ~100 at steep angles, 3–4 cm real readings dropped as fake) → `approach_far_deg` 12, `diag_hold_s`, `close_agree`. Untested.
 
 ## Conventions
 
