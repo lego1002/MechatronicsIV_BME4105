@@ -1,10 +1,19 @@
 // 吸塵機器人韌體：Arduino Nano（ATmega328P）／ STM32 Nucleo-L432KC
-//   - MPU6050 陀螺儀 z 軸 @200Hz 積分出航向角（yaw）
-//   - TB6612FNG 雙馬達差速驅動
+//   - MPU6050 陀螺儀 z 軸 @200Hz 積分出航向角（yaw）；2026-12-05 起 IMU 接 Pi（IMU_ON_MCU 0），這部分不跑
+//   - L298N 雙馬達差速驅動（舊板 TB6612FNG）、HC-SR04 ×3（前、右前、右後）、前方急煞（W）
 //   - 透過 USB 序列埠和 Pi 溝通（Nano：/dev/ttyUSB0，Nucleo：/dev/ttyACM0），協定見 ../README.md
 #include <Arduino.h>
 #include <Wire.h>
 #include "config.h"
+#ifndef IMU_ON_MCU
+#define IMU_ON_MCU 1
+#endif
+#ifndef GUARD_JUMP_MM
+#define GUARD_JUMP_MM 80
+#endif
+#ifndef BRAKE_MS
+#define BRAKE_MS 200
+#endif
 #if defined(ARDUINO_ARCH_AVR)
 #include <avr/wdt.h>
 // 看門狗（中斷＋重開模式）：250ms 沒餵先進中斷做記號，再 250ms 還沒餵就重開，總共 500ms。
@@ -170,7 +179,10 @@ static bool holdGaveUp = false;   // 誤差太大放棄，停車（線速度 = 0
 static float holdYaw = 0, holdI = 0, holdCorr = 0;
 static uint32_t lastHoldUs = 0;
 
+static bool guardBlock = false;  // 前方急煞後：不准往前（lin > 0 當 0），直到下一個 W 指令
+
 static void mixUpdate() {
+  if (guardBlock && cmdLin > 0) cmdLin = 0;
   bool enabled = holdKp > 0 || holdKi > 0 || holdKd > 0;
   if (cmdLin == 0) holdGaveUp = false;
   bool want = enabled && !holdGaveUp && imuOk && !calibrating && cmdLin != 0 &&
@@ -352,8 +364,22 @@ static void setMotor(int idx, uint8_t pwmPin, uint8_t in1, uint8_t in2, int16_t 
   pwmWrite(idx, pwmPin, abs(v));
 }
 
+// 短路煞車（X 指令、前方急煞）：L298N 的 EN 全開、IN1 = IN2 = HIGH，馬達兩端短路，比滑行停得快。
+// 維持 BRAKE_MS 後放掉（loop 裡 brakeUpdate），期間的 V 指令照收但不輸出。
+static uint32_t brakeStartMs = 0;
+static bool braking = false;
+
 static void applyMotors() {
   if (!motorsAllowed) return;
+  if (braking) {
+    digitalWrite(PIN_AIN1, HIGH);
+    digitalWrite(PIN_AIN2, HIGH);
+    digitalWrite(PIN_BIN1, HIGH);
+    digitalWrite(PIN_BIN2, HIGH);
+    pwmWrite(0, PIN_PWMA, 255);
+    pwmWrite(1, PIN_PWMB, 255);
+    return;
+  }
   setMotor(0, PIN_PWMA, PIN_AIN1, PIN_AIN2, MOTOR_SWAP_LR ? outRight : outLeft);
   setMotor(1, PIN_PWMB, PIN_BIN1, PIN_BIN2, MOTOR_SWAP_LR ? outLeft : outRight);
 }
@@ -365,6 +391,20 @@ static void stopNow() {
   cmdLeft = cmdRight = outLeft = outRight = 0;
   outLeftQ = outRightQ = 0;
   applyMotors();
+}
+
+static void brakeNow() {
+  stopNow();
+  braking = true;
+  brakeStartMs = millis();
+  applyMotors();
+}
+
+static void brakeUpdate() {
+  if (braking && millis() - brakeStartMs >= BRAKE_MS) {
+    braking = false;
+    applyMotors();  // 放掉（目前的輸出，通常是 0 = 滑行）
+  }
 }
 
 // 梯形加減速：離開 0（加速）每秒最多變化 255*1000/accelMs，往 0（減速）用 decelMs；
@@ -558,22 +598,22 @@ static void camUpdate() {
 
 // ---------------- 超音波 HC-SR04 ----------------
 // 三顆輪流：每 US_PERIOD_MS 觸發下一顆，ECHO 的上升／下降邊緣由 pin-change 中斷記 micros()，主迴圈不會被卡住。
-// 每顆保留最近 3 次讀數取中位數（沒回波當作無限遠），偶發的雜訊或漏接不會讓距離跳一下。
-// 距離 cm = 脈寬 µs / 58；-1 = 沒回波（超過 US_MAX_CM、沒接或太近）
-enum { US_F, US_L, US_R, US_N };
-static int16_t usCm[US_N] = {-1, -1, -1};
+// 每顆保留最近 3 次讀數取中位數，偶發的雜訊或漏接不會讓距離跳一下。
+// 單位 mm（脈寬 µs × 10 / 58），D 回報成 cm 一位小數（右前、右後相距 10 cm，差 1 cm = 5.7°，要比 1 cm 細）；-1 = 沒回波
+enum { US_F, US_R, US_RR, US_N };
+static int16_t usMm[US_N] = {-1, -1, -1};
+// 前方急煞（W <mm>）：每量到一筆前方讀數就比，≤ guardMm 而且前一筆 ≤ guardMm + GUARD_JUMP_MM → 煞車
+static int16_t guardMm = 0;       // 0 = 關
+static int16_t usFrontPrev = -1;  // 前一筆前方原始讀數（不是中位數）
 #if defined(ARDUINO_ARCH_AVR) && PIN_US_F_TRIG >= 0
-static const uint8_t usTrig[US_N] = {PIN_US_F_TRIG, PIN_US_L_TRIG, PIN_US_R_TRIG};
-static const uint8_t usEcho[US_N] = {PIN_US_F_ECHO, PIN_US_L_ECHO, PIN_US_R_ECHO};
+static const uint8_t usTrig[US_N] = {PIN_US_F_TRIG, PIN_US_R_TRIG, PIN_US_RR_TRIG};
+static const uint8_t usEcho[US_N] = {PIN_US_F_ECHO, PIN_US_R_ECHO, PIN_US_RR_ECHO};
 static int16_t usHist[US_N][3] = {{-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}};
 static uint8_t usHistIdx[US_N] = {0, 0, 0};
 static volatile uint8_t *usEchoIn;   // 目前量測那顆的 ECHO 輸入暫存器和位元
 static volatile uint8_t usEchoMask = 0;
 static volatile uint32_t usRiseUs = 0, usWidthUs = 0;
 static volatile uint8_t usPhase = 0;  // 0 閒置 / 1 等上升 / 2 等下降 / 3 量到了
-// 量測順序：前方每 60ms（停車要準）、右每 90ms（沿牆）、左每 180ms（只有置中用）
-static const uint8_t usSeq[] = {US_F, US_R, US_F, US_R, US_F, US_L};
-static uint8_t usSeqIdx = 0;
 static uint8_t usCur = US_F;
 static uint32_t usTrigMs = 0;
 
@@ -614,6 +654,20 @@ static void usInit() {
   }
 }
 
+static void printMm(int16_t mm);
+
+static void guardCheck(int16_t mm) {
+  int16_t prev = usFrontPrev;
+  usFrontPrev = mm;
+  if (guardMm <= 0 || mm < 0 || mm > guardMm || prev < 0 || prev > guardMm + GUARD_JUMP_MM) return;
+  guardMm = 0;
+  guardBlock = true;
+  brakeNow();
+  Serial.print(F("L guard stop "));
+  printMm(mm);
+  Serial.println();
+}
+
 static void usUpdate() {
   uint32_t now = millis();
   if (now - usTrigMs < US_PERIOD_MS) return;
@@ -625,16 +679,16 @@ static void usUpdate() {
     usEchoMask = 0;
     usPhase = 0;
     interrupts();
-    int16_t cm = -1;
+    int16_t mm = -1;
     if (phase == 3) {
-      uint32_t c = w / 58;
-      if (c >= 2 && c <= US_MAX_CM) cm = c;
+      uint32_t m = w * 10 / 58;
+      if (m >= 20 && m <= US_MAX_CM * 10L) mm = m;
     }
-    usHist[usCur][usHistIdx[usCur]] = cm;
-    usCm[usCur] = usFilter(usHist[usCur], usHistIdx[usCur]);
+    usHist[usCur][usHistIdx[usCur]] = mm;
+    usMm[usCur] = usFilter(usHist[usCur], usHistIdx[usCur]);
     usHistIdx[usCur] = (usHistIdx[usCur] + 1) % 3;
-    usSeqIdx = (usSeqIdx + 1) % sizeof(usSeq);
-    usCur = usSeq[usSeqIdx];
+    if (usCur == US_F) guardCheck(mm);
+    usCur = (usCur + 1) % US_N;
   }
   // 觸發下一顆：TRIG 拉高 10µs
   usTrigMs = now;
@@ -651,6 +705,17 @@ static void usUpdate() {
 static void usInit() {}
 static void usUpdate() {}
 #endif
+
+// mm → 「23.4」；-1 → 「-1」
+static void printMm(int16_t mm) {
+  if (mm < 0) {
+    Serial.print(-1);
+    return;
+  }
+  Serial.print(mm / 10);
+  Serial.print('.');
+  Serial.print(mm % 10);
+}
 
 // ---------------- 電池電壓 ----------------
 static float vbatAdc = -1;  // 低通濾波後的 ADC 值（0~1023），-1 = 還沒讀過
@@ -690,6 +755,19 @@ static void handleLine(char *s) {
     case 'S':
       stopNow();
       break;
+    case 'X':  // 短路煞車 BRAKE_MS 後放掉（Pi 自己看到前牆時用）
+      brakeNow();
+      break;
+    case 'W':  // W <mm>：前方急煞距離，0 = 關。每次 W 都解除上次急煞後「不准往前」的鎖
+      if (sscanf(s + 1, "%d", &a) == 1) {
+        guardMm = constrain(a, 0, 4000);
+        guardBlock = false;
+        usFrontPrev = -1;
+        Serial.print(F("L guard "));
+        Serial.print(guardMm);
+        Serial.println(F(" mm"));
+      }
+      break;
     case 'A':  // A <加速ms> [減速ms]：PWM 0→255 花的時間，0 = 不限制；只給一個數 = 加減速都設成它
       {
         int n = sscanf(s + 1, "%d %d", &a, &b);
@@ -722,7 +800,7 @@ static void handleLine(char *s) {
       }
       break;
     case 'Z':  // 航向角歸零並重新估計偏移（車子要靜止）
-      if (imuOk) startCalibration();
+      if (IMU_ON_MCU && imuOk) startCalibration();
       break;
     case 'P':  // P <n>：原樣回傳，用來量延遲
       Serial.println(s);
@@ -748,6 +826,10 @@ static void handleLine(char *s) {
       break;
 #endif
     case 'I':  // 掃描 I2C 匯流排，查 IMU 接線用
+      if (!IMU_ON_MCU) {
+        Serial.println(F("L imu is on the Pi (IMU_ON_MCU 0), no i2c scan"));
+        break;
+      }
       Serial.print("L i2c scan:");
       for (uint8_t addr = 1; addr < 127; addr++) {
 #if defined(ARDUINO_ARCH_AVR)
@@ -856,21 +938,27 @@ void setup() {
   Wire.setSDA(PIN_IMU_SDA);
   Wire.setSCL(PIN_IMU_SCL);
 #endif
-  Wire.begin();
-  Wire.setClock(I2C_HZ);
+  if (IMU_ON_MCU) {
+    Wire.begin();
+    Wire.setClock(I2C_HZ);
 #if defined(ARDUINO_ARCH_AVR)
-  Wire.setWireTimeout(3000, true);  // AVR 的 Wire 預設沒有逾時，線鬆掉會卡死整個迴圈
+    Wire.setWireTimeout(3000, true);  // AVR 的 Wire 預設沒有逾時，線鬆掉會卡死整個迴圈
 #endif
+  }
 
   delay(100);
   Serial.println("L boot vacuum-fw");
 #if defined(ARDUINO_ARCH_AVR)
   Serial.println(wdtReset ? F("L reset cause: watchdog") : F("L reset cause: other"));
-  Serial.print(F("L i2c idle SDA="));
-  Serial.print(idleSda);
-  Serial.print(F(" SCL="));
-  Serial.print(idleScl);
-  Serial.println(idleSda && idleScl ? F(" ext-pullup=yes") : F(" ext-pullup=NO (IMU module unpowered or not connected?)"));
+  if (IMU_ON_MCU) {
+    Serial.print(F("L i2c idle SDA="));
+    Serial.print(idleSda);
+    Serial.print(F(" SCL="));
+    Serial.print(idleScl);
+    Serial.println(idleSda && idleScl ? F(" ext-pullup=yes") : F(" ext-pullup=NO (IMU module unpowered or not connected?)"));
+  } else {
+    Serial.println(F("L imu on Pi (not read by MCU)"));
+  }
 #else
   Serial.print("L i2c idle SDA=");
   Serial.print(idleSda);
@@ -884,7 +972,7 @@ void setup() {
   Serial.print(" B=");
   Serial.println(hasHwPwm(PIN_PWMB) ? "hw" : "soft");
   if (PIN_STBY < 0) Serial.println(F("L STBY pin not set (ok for L298N; TB6612 needs STBY tied high)"));
-  imuOk = imuInit();
+  imuOk = IMU_ON_MCU ? imuInit() : false;
   imuRetryMs = millis();
   lastImuUs = micros();
 #if defined(ARDUINO_ARCH_AVR)
@@ -902,7 +990,9 @@ void loop() {
 #endif
   readSerial();
 
-  if (imuOk) {
+  if (!IMU_ON_MCU) {
+    // IMU 在 Pi 上
+  } else if (imuOk) {
     imuUpdate();
   } else if (millis() - imuRetryMs > 1000) {
     imuRetryMs = millis();
@@ -923,6 +1013,7 @@ void loop() {
     Serial.println("L cmd timeout, stop");
   }
   mixUpdate();
+  brakeUpdate();
   rampUpdate();
   camUpdate();
   vacuumUpdate();
@@ -946,25 +1037,27 @@ void loop() {
   static uint32_t lastReport = 0;
   if (millis() - lastReport >= REPORT_PERIOD_MS) {
     lastReport = millis();
-    // D <yaw 度> <角速度 度/秒> <前方 cm> <右側 cm> <狀態> <電池 mV> <左側 cm>
-    // 狀態：0 正常 / 1 校正中 / 2 IMU 錯誤；距離 -1 = 沒回波；左側是後來加的，放最後面，舊的解析程式不受影響
+    // D <yaw 度> <角速度 度/秒> <前方 cm> <右前 cm> <狀態> <電池 mV> <右後 cm>
+    // 狀態：0 正常 / 1 校正中 / 2 IMU 錯誤（IMU 在 Pi 上時一律 0，yaw／角速度 0）；
+    // 距離 cm 一位小數，-1 = 沒回波；第 7 欄 12-05 前是左側，現在是右後
     Serial.print("D ");
     Serial.print(yawDeg, 2);
     Serial.print(' ');
     Serial.print(rateDps, 2);
     Serial.print(' ');
-    Serial.print(usCm[US_F]);
+    printMm(usMm[US_F]);
     Serial.print(' ');
-    Serial.print(usCm[US_R]);
+    printMm(usMm[US_R]);
     Serial.print(' ');
-    Serial.print(!imuOk ? 2 : calibrating ? 1 : 0);
+    Serial.print(!IMU_ON_MCU ? 0 : !imuOk ? 2 : calibrating ? 1 : 0);
     Serial.print(' ');
     Serial.print(vbatMv());  // 電池電壓 mV，-1 = 沒接
     Serial.print(' ');
-    Serial.println(usCm[US_L]);
+    printMm(usMm[US_RR]);
+    Serial.println();
   }
 
   // LED：校正中快閃、正常慢閃、IMU 錯誤恆亮
-  uint32_t period = !imuOk ? 0 : calibrating ? 100 : 1000;
+  uint32_t period = !IMU_ON_MCU ? 1000 : !imuOk ? 0 : calibrating ? 100 : 1000;
   if (PIN_LED >= 0) digitalWrite(PIN_LED, period == 0 ? HIGH : (millis() / period) % 2);
 }

@@ -1,27 +1,40 @@
-"""期末自走任務：照 docs/architecture.md §3 的路線，只用前／左／右超音波（不用 IMU），風扇全程開。
+"""期末自走任務（2026-12-05 重寫）：前、右前、右後三顆超音波 + Pi 上的 IMU，風扇全程開。
 
-指令（兩種都可以）：
-  ROS  /mission/cmd  std_msgs/String  "start"、"start N"（從第 N 步開始，分段測試用）、"stop"、
-       "start N M"（只跑第 N～M 步，例如 start 3 5 = 沿牆→左轉→沿牆，一個轉角）、"wall"、"wall 秒數"（只測循牆：右側維持 r_set 往前走，前方到 f_corner 或時間到就停）
-  UDP  127.0.0.1:9911 送同樣的文字（menu.sh 用：printf start > /dev/udp/127.0.0.1/9911）
-每次執行把 時間、前左右讀數、右側中位數、右側變化率、lin、ang 記在 trace_file（CSV，每次覆蓋），調 PID 用。
-狀態：
-  /mission/state  std_msgs/String（latched）："idle"、"running 7/19 名稱 12s"、"done 128s"、"stopped 原因"
-  state_file 參數指定的檔案（同樣內容，給 menu.sh 讀）
+12-05 下午那版（Chatlog.txt）沒存到，這是照 Chatlog 的最後狀態和使用者 12-05 晚上的要求重新寫的：
+  路線 14 步（docs/architecture.md §3）
+    1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front」才停
+    2  倒退（不掉頭）：IMU 保持航向，倒退到前方 ≈ back_stop_front（連兩筆確認），不限時間
+    3  右轉朝南（IMU −90°）
+    4  沿西牆往南   5 左轉   6 沿南牆往東   7 左轉   8 沿東牆往北   9 左轉   10 沿北牆往西   11 左轉
+    12 沿西牆往南，右前、右後都看不到牆（入口缺口）就停
+    13 右轉朝西（IMU −90°）
+    14 出場：IMU 保持航向走 exit_s 秒
+  沿牆   右側保持 wall_dist（15 cm）；前方 ≤ front_stop（15 cm）停車、IMU 左轉 90°
+         車頭相對牆的角度 rel（+ = 車頭朝外／往左）：
+           IMU 能用 → rel = 航向 − 牆的方向；牆的方向一開始 = 上一個轉彎的目標，
+                      之後用右前、右後兩顆（相距 right_gap 10 cm）算的偏角慢慢修正（wall_ref_tau）
+           IMU 不能用 → 直接用兩顆算的偏角
+         想要的角度：離牆 > wall_dist + far_band（連續 far_confirm_s）朝牆 approach_far_deg，
+                     > wall_dist + wall_tol 朝牆 approach_deg，< wall_dist − wall_tol 朝外 approach_deg，其他平行
+         ang = ang_trim + 積分 + head_kp × (想要 − rel)，限制在 ±head_ang_max
+         右前沒回波、讀數 < min_valid，或兩顆差 > rear_swap_diff 而右後比較近 → 改用右後的距離
+  斜向   前方超音波裝在右前角、朝前：車頭朝右牆 ≥ diag_deg 而前方 ≤ diag_front → 往左 diag_ang；
+         斜著碰到停車距離（Arduino 急煞）→ 原地左轉回平行再繼續沿牆（每段最多 diag_max 次）
+  停車   沿牆時把停車距離交給 Arduino（/motor/front_guard → W），它看到前方 ≤ 就自己短路煞車並回報
+         /motor/guard_stop；Pi 自己看到（前一筆也在附近，濾掉單筆跳值）也會送 /motor/brake
+  轉彎   IMU：快轉到剩 turn_slow_deg，慢轉到剩 turn_lead_deg，停下後差 > turn_tol 就補小脈衝。
+         IMU 不能用就照 spin_deg_per_s 算時間轉
 
-待命時完全不發 /cmd_vel，網頁遙控照常可以用。執行中網頁推搖桿或按停止，teleop 會送 stop。
-參數都在 config/mission.yaml，改完要重開 vacuum-ros2（menu 按 2 兩次）。
-
-控制方式（沒有陀螺儀、沒有編碼器）：
-  沿牆   想要的變化率 = clamp(−kp·(右 − 設定), ±rate_max)，ang = −kd·(右的變化率 − 想要的)
-         （右側取 filter_s 秒中位數，|ang| ≤ ang_ratio·lin），讀數離設定太遠（入口缺口、漏回波）就 ang = 0 直走
-  置中   ang = −(kp·(右 − 左 − 2·offset) + kd·變化率)
-  轉彎   先照時間原地轉到「目標角度 − sweep」，再慢慢掃 2·sweep，記錄參考超音波，
-         找最小值那一段（平台）的中點，倒轉回去對準。所以 spin_deg_per_s 只要大概對（誤差 < sweep）就好；
-         log 會印每次轉彎的偏差，用來修 spin_deg_per_s。
+指令（/mission/cmd std_msgs/String，或 UDP 127.0.0.1:9911）：
+  start | start N | start N M（只跑第 N～M 步）| stop
+  wall [秒]   只測沿牆：沿牆直到前方 front_stop 或時間到（不轉彎）
+  calib       車子放好、跟右牆平行靜止，量 3 秒「右後 − 右前」的讀數差，log 會印建議的 rear_offset
+狀態：/mission/state（latched）與 state_file：idle / running 7/14 名稱 12s / done 128s / stopped 原因
+trace_file：每 50ms 一行 CSV（每次覆蓋，結束時另存一份到同資料夾的 traces/），用 ros2_ws/check_trace.py 看。
 """
 import math
 import os
+import shutil
 import socket
 import time
 import traceback
@@ -34,67 +47,76 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import Range
-from std_msgs.msg import Bool, String, UInt8, UInt16
+from std_msgs.msg import Bool, Empty, Float32, String, UInt8, UInt16
 
 DEFAULTS = {
-    # 車子幾何（cm）：a 前超音波→輪軸中點（前後）、b 右超音波→車中線、c 左超音波→車中線
-    'a': 8.0, 'b': 8.0, 'c': 8.0,
-    'nozzle_front': 5.0,     # 吸口中央在前超音波後面
-    'nozzle_right': 7.5,     # 吸口中央在右超音波往內
-    # 路線（cm）
     'arena': 300.0,
-    'r_set': 8.0,            # 沿牆時右側讀數
-    'f_corner': 7.5,         # 轉角停車的前方讀數（吸口到離牆 12.5）
-    'f_turn': 10.0,          # 轉角原地轉之前先倒退到這裡：車角繞輪軸中點轉的半徑 ≈ √((a+3)²+(b+3)²) = 15.6，
-                             # 前方 + a 要大於它（7.5 + 8 = 15.5 會刮到前牆）
-    'start_margin': 3.0,     # 第 1 步早一點停，右轉完離西牆 r_set + 這個（入口那段右側看不到牆）
-    'f_tr': 60.0,            # 東牆往北停在這裡，不進 TR
-    'jog_x': 240.0,          # 繞過 TR 時吸口的 x
-    'center_pass_x': 162.0,  # 中間那趟吸口要過的 x
-    'center_offset': 0.0,    # 置中時車中線偏右幾 cm（+ = 離右牆近）
-    # 前進（/cmd_vel 比例 0~1，1 = PWM 255）
-    'lin_max': 0.3,
-    'lin_min': 0.22,          # 快到牆時的最低速度（要大於馬達死區）
-    'slow_dist': 30.0,       # 離停止點多遠開始減速
-    'coast_cm': 2.0,         # 送停止後還會滑多遠，提早停
-    'front_lead_s': 0.25,    # 再多提早「接近速度 × 這個秒數」停（超音波更新＋迴圈＋馬達減速的延遲）
+    # 感測器
+    'right_gap': 10.0,       # 右前、右後超音波前後相距（cm，12-05 使用者：右後在右前後方 10 cm）
+    'rear_offset': 0.0,      # 跟牆平行時「右後 − 右前」的讀數差（cm，兩顆裝得不一樣深）。用 calib 指令量
+    'rear_swap_diff': 10.0,  # 右前、右後差超過這個而右後比較近 → 用右後的距離
+    'min_valid': 6.0,        # 右側讀數小於這個當作假讀數（12-05 右前壞掉時讀 2–6 cm）
+    'filter_s': 0.3,         # 讀數取最近這幾秒的中位數（每顆約 90ms 一筆）
+    # 沿牆
+    'wall_dist': 15.0,       # 右側保持這個 cm（12-05 使用者）
+    'front_stop': 15.0,      # 前方到這個 cm 停車左轉（12-05 晚上使用者：15）
+    'brake_lead': 5.0,       # 停車距離多抓這麼多（煞車後還會滑，12-05 實測 3.5–7.5 cm）
+    'wall_tol': 1.0,         # 離 wall_dist ± 這個以內算到了，保持平行
+    'approach_deg': 8.0,
+    'approach_far_deg': 15.0,
+    'far_band': 5.0,
+    'far_confirm_s': 0.6,
+    'wall_seen_max': 150.0,  # 右側比這個遠 = 沒看到牆（缺口），保持牆的方向直走
+    'wall_ref_tau': 2.0,     # 用兩顆算的偏角修正牆的方向的時間常數（秒）
+    'pair_max_deg': 20.0,    # 兩顆算的偏角在 ± 這個以內才拿來修正
+    'head_kp': 0.004,        # 角度差 1° 給多少 ang
+    'head_ang_max': 0.06,
+    'hold_ki': 0.002,        # 積分（每 1°·s），慢慢學左右輪不對稱；沿牆、直線段共用
+    'hold_i_max': 0.04,
+    'ang_trim': -0.012,      # 前進時固定加的 ang（+ = 往左）。12-05：−0.022 太多（往右偏 2–4°/s），12-04：0 往左偏
+    'back_trim': 0.0,        # 倒退時固定加的 ang
+    'diag_front': 40.0,
+    'diag_deg': 10.0,
+    'diag_ang': 0.05,
+    'diag_max': 3,
+    # 速度（/cmd_vel 比例，1 = PWM 255）
+    'lin_max': 0.34,         # 12-05 實測：直走約 31 cm/s、沿牆 19–24 cm/s
+    'back_speed': 0.34,      # 倒退約 22 cm/s
+    # 路線
+    'go_stop_front': 135.0,  # 第 1 步：前方連續 go_confirm_n 筆 < 這個才停
+    'go_confirm_n': 3,
+    'back_stop_front': 265.0,  # 第 2 步：倒退到前方 ≈ 這個
+    'confirm_lead': 8.0,     # 倒退要連兩筆確認，晚一筆約 7 cm，提早這麼多煞
+    'gap_open': 40.0,        # 找入口：右前、右後都 > wall_dist + 這個（或沒回波）
+    'gap_confirm_s': 0.6,
+    'gap_arm_s': 1.0,        # 要先看到西牆這麼多秒才開始找缺口
+    'gap_extra_s': 0.0,      # 看到缺口後再往前走幾秒（現場調）
+    'exit_s': 20.0,
+    'f_exit': 10.0,
     # 轉彎
     'spin_speed': 0.35,
-    'spin_deg_per_s': 65.0,  # spin_speed 下每秒轉幾度（要量；log 的偏差可以拿來修）
-    'sweep_deg': 25.0,       # 對準時左右各掃幾度
-    'sweep_speed': 0.28,
-    'sweep_deg_per_s': 38.0, # sweep_speed 下每秒轉幾度
-    'plateau_tol': 1.5,      # 讀數在最小值 + 這個範圍內都算「垂直」
-    # 控制
-    # 沿牆用串級：先由距離誤差決定「想要以多快的速度靠近／離開牆」（有上限 = 限制車頭偏角），
-    # 再用 ang 追這個變化率。直接 PD 時離牆遠會打滿轉向、車頭歪 30° 以上，延遲又長，回不來（12-03 實測）
-    'wall_kp': 0.4,          # 每 cm 誤差想要的變化率（cm/s）
-    'wall_rate_max': 3.0,    # 想要的變化率上限（cm/s）；車速 18 cm/s 時約 10° 偏角
-    'wall_kd': 0.004,        # 變化率和想要的差 1 cm/s 給多少 ang
-    'wall_test_front': 8.0,  # 循牆測試：停好時前方約這個距離（提早量 = coast_cm + 接近速度 × front_lead_s）
-    'wall_lost_s': 1.0,      # 沿牆時右側讀數連續這麼久不可信（離設定 > valid_band）就停車；0 = 不停、直走
-    'center_kp': 0.006,
-    'center_kd': 0.012,
-    'ang_max': 0.15,
-    'ang_trim': 0.0,         # 前進時固定加的 ang（抵消左右輪不對稱；+ = 往左）。看 trace 沿牆時平均 ang 來設
-    'ang_ratio': 0.15,       # 前進時 |ang| ≤ 這個 × lin：轉向太大車頭會歪很多，右側超音波斜打到牆讀數亂跳 → 蛇行
-    'valid_band': 20.0,      # 沿牆時讀數離設定超過這個就不信（缺口、漏回波）
-    'deriv_window': 0.4,     # 變化率 = (現在的中位數 − 這麼多秒前的中位數) / 這個時間（秒）
-    'filter_s': 0.3,         # 沿牆用的右側讀數取最近這幾秒的中位數（濾掉單筆跳很遠的回波）
-    # 出口：往西穿過缺口時前方看不到牆，所以照時間走
-    'exit_s': 20.0,          # 掉頭後用 lin_max 往西走幾秒（要在現場調到整台車出去）
-    'f_exit': 10.0,          # 前方小於這個就提早停（出口外有東西）
+    'spin_slow': 0.28,
+    'turn_slow_deg': 25.0,   # 剩這麼多度改慢轉
+    'turn_lead_deg': 5.0,    # 剩這麼多度就停（停下來還會轉一點）
+    'turn_tol': 3.0,
+    'turn_lag_s': 0.12,      # 送停止到真的停下的時間：剩「轉速 × 這個」度就停
+    'turn_pulse_dps': 60.0,  # 補角度脈衝一開始假設每秒轉幾度（之後自己學）
+    'turn_fix_max': 6,
+    'spin_deg_per_s': 150.0, # 沒有 IMU 時照時間轉用
     # 其他
-    'accel_ms': 300,         # 任務中的馬達加速時間（結束後還原）
-    'settle_s': 0.4,         # 每步之間停多久
+    'use_imu': True,
+    'imu_timeout_s': 0.3,
+    'accel_ms': 300,
+    'settle_s': 0.4,
     'step_timeout_s': 30.0,
     'sensor_timeout_s': 0.5,
-    'time_limit_s': 0.0,     # > 0：超過就停車
     'fan_off_at_end': True,
     'udp_port': 9911,
     'state_file': '',
-    'trace_file': '',        # 每次執行的感測器／指令紀錄（CSV），空字串 = 不記
+    'trace_file': '',
 }
+
+SENSORS = ('front', 'right', 'rear')
 
 
 class Abort(Exception):
@@ -105,21 +127,31 @@ def clamp(x, lo, hi):
     return max(lo, min(hi, x))
 
 
+def wrap(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
 class Mission(Node):
     def __init__(self):
         super().__init__('mission')
-        # dynamic_typing：yaml 裡寫 8 或 8.0 都可以（不然型別不合 ROS 會直接報錯）
         anytype = ParameterDescriptor(dynamic_typing=True)
         self.p = SimpleNamespace(**{k: type(v)(self.declare_parameter(k, v, anytype).value)
                                     for k, v in DEFAULTS.items()})
-
-        self.stop_note = ''  # 最後一次停車的原因，done 時印出來
-        self.us = {n: deque(maxlen=200) for n in ('front', 'left', 'right')}  # (t, cm 或 None)
-        for n in self.us:
-            self.create_subscription(Range, f'range/{n}', lambda m, n=n: self.on_range(n, m), 10)
-        self.mcu_status = 0
-        self.create_subscription(UInt8, 'mcu/status', self.on_status, 10)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+        self.us = {n: deque(maxlen=200) for n in SENSORS}  # (t, cm 或 None)
+        for n in SENSORS:
+            self.create_subscription(Range, f'range/{n}', lambda m, n=n: self.on_range(n, m), 10)
+        self.yaw = None          # (t, 度)
+        self.yaw_rate = 0.0
+        self.imu_status = 2
+        self.create_subscription(Float32, 'imu/yaw', self.on_yaw, 10)
+        self.create_subscription(Float32, 'imu/yaw_rate', lambda m: setattr(self, 'yaw_rate', m.data), 10)
+        self.create_subscription(UInt8, 'imu/status', lambda m: setattr(self, 'imu_status', m.data), latched)
+        self.mcu_status = 0
+        self.create_subscription(UInt8, 'mcu/status', lambda m: setattr(self, 'mcu_status', m.data), 10)
+        self.guard_hit = None
+        self.create_subscription(Float32, 'motor/guard_stop', self.on_guard_stop, 10)
         self.prev_accel = None
         self.create_subscription(UInt16, 'motor/accel_state', self.on_accel_state, latched)
         self.create_subscription(String, 'mission/cmd', lambda m: self.command(m.data), 10)
@@ -127,6 +159,8 @@ class Mission(Node):
         self.pub_cmd = self.create_publisher(Twist, 'cmd_vel', 10)
         self.pub_vac = self.create_publisher(Bool, 'vacuum/cmd', 10)
         self.pub_accel = self.create_publisher(UInt16, 'motor/accel_ms', 10)
+        self.pub_guard = self.create_publisher(Float32, 'motor/front_guard', 10)
+        self.pub_brake = self.create_publisher(Empty, 'motor/brake', 10)
         self.pub_state = self.create_publisher(String, 'mission/state', latched)
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -138,83 +172,175 @@ class Mission(Node):
         self.trace = None
         self.t_start = 0.0
         self.step = (0, 0, '')
+        self.last = 0
         self.last_fan = 0.0
         self.last_state_write = 0.0
+        self.reset_run_state()
         self.set_state('idle')
         self.create_timer(0.05, self.tick)
-        self.get_logger().info(f'待命；指令：/mission/cmd 或 UDP 127.0.0.1:{self.p.udp_port}（start / start N / stop）')
+        self.get_logger().info(f'待命；指令：/mission/cmd 或 UDP 127.0.0.1:{self.p.udp_port}'
+                               '（start / start N / start N M / stop / wall / calib）')
+
+    def reset_run_state(self):
+        self.stop_note = ''
+        self.seg_heading = None   # 上一個轉彎的目標航向 = 下一段要走的方向
+        self.hold_heading = None  # 第 1、2 步保持的航向
+        self.wall_ref = None      # 沿牆中：牆的方向（IMU 航向）
+        self.hold_i = 0.0
+        self.diag_state = 0
+        self.side_src = ''
+        self.dbg = {}             # trace 用：wall_d、rel、pair、want
+        self.far_since = None
+        self.fan = True
+        if not hasattr(self, 'pulse_dps'):
+            self.pulse_dps = self.p.turn_pulse_dps  # 補角度脈衝每秒轉幾度（學出來的，整個節點保留）
 
     # ---------- 輸入 ----------
     def on_range(self, name, m):
         cm = m.range * 100.0 if math.isfinite(m.range) else None
         self.us[name].append((time.monotonic(), cm))
 
-    def on_status(self, m):
-        self.mcu_status = m.data
+    def on_yaw(self, m):
+        self.yaw = (time.monotonic(), m.data)
+
+    def on_guard_stop(self, m):
+        self.guard_hit = m.data
+        self.get_logger().info(f'  Arduino 前方急煞：{m.data:.1f} cm')
 
     def on_accel_state(self, m):
         if self.gen is None:
             self.prev_accel = m.data
 
+    def imu_ok(self):
+        return (self.p.use_imu and self.imu_status == 0 and self.yaw is not None
+                and time.monotonic() - self.yaw[0] < self.p.imu_timeout_s)
+
+    def heading(self):
+        return self.yaw[1] if self.imu_ok() else None
+
     def cur(self, name):
-        """最新讀數（cm）；沒回波或資料太舊回傳 None。"""
         q = self.us[name]
         if not q or time.monotonic() - q[-1][0] > self.p.sensor_timeout_s:
             return None
         return q[-1][1]
 
-    def median(self, name, ago=0.0):
-        """(now − ago − filter_s, now − ago] 這段時間讀數的中位數（cm），沒有資料回傳 None。
-        bridge 50Hz 重送同一個值、韌體約 90ms 才更新一次，所以 0.3 秒大約涵蓋 3 次更新，
-        單獨一次跳很遠（斜著打到牆、漏回波）會被濾掉，連續兩次以上才算數。"""
-        end = time.monotonic() - ago
-        vals = sorted(v for t, v in self.us[name] if v is not None and end - self.p.filter_s < t <= end)
-        if len(vals) < 3:
+    def median(self, name):
+        """最近 filter_s 秒的中位數（bridge 50Hz 重送同一筆，所以是按時間加權）。不到一半有回波 → None。"""
+        now = time.monotonic()
+        win = [v for t, v in self.us[name] if now - t <= self.p.filter_s]
+        vals = sorted(v for v in win if v is not None)
+        if not vals or len(vals) * 2 < len(win):
             return None
         return vals[len(vals) // 2]
 
-    def slope(self, name):
-        """中位數的變化率（cm/s），資料不夠回傳 0。"""
-        a, b = self.median(name), self.median(name, self.p.deriv_window)
-        return 0.0 if a is None or b is None else (a - b) / self.p.deriv_window
-
-    def approach_speed(self):
-        """前方最近 0.3 秒的接近速度（cm/s，≥ 0，上限 40）。超過 150 cm 的讀數不算（沒對到牆的亂跳）。"""
+    def distinct(self, name, span):
+        """最近 span 秒內「不同的」讀數（依序，None = 沒回波）。韌體約 90ms 更新一筆，bridge 50Hz 重送。"""
         now = time.monotonic()
-        pts = [(t, v) for t, v in self.us['front'] if v is not None and v < 150 and now - t <= 0.3]
-        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 0.15:
-            return 0.0
-        return clamp((pts[0][1] - pts[-1][1]) / (pts[-1][0] - pts[0][0]), 0.0, 40.0)
+        seq = []
+        for t, v in self.us[name]:
+            if now - t <= span and (not seq or v != seq[-1]):
+                seq.append(v)
+        return seq
 
-    def ref(self, kind):
-        if kind == 'sum':
-            l, r = self.cur('left'), self.cur('right')
-            return None if l is None or r is None else l + r
-        return self.cur(kind)
+    def front_reach(self, th, below, n=2):
+        """前方最近 n 筆不同讀數都 < th（below）或都 > th 才回傳說明文字，不然 None。"""
+        seq = self.distinct('front', 0.12 * n + 0.3)
+        if len(seq) < n:
+            return None
+        last = seq[-n:]
+        if any(v is None or (v >= th if below else v <= th) for v in last):
+            return None
+        return f'前方 {last[-1]:.1f} cm {"<" if below else ">"} {th:.1f}（連 {n} 筆）'
 
-    def command(self, text):
-        words = text.strip().split()
-        if not words:
+    def front_hit(self, th):
+        """沿牆停車（Pi 這邊）：最新一筆 ≤ th，而且前一筆在 th + 8 以內（濾掉遠距離單筆跳成近距離）。"""
+        seq = self.distinct('front', 0.5)
+        if len(seq) < 2 or seq[-1] is None or seq[-2] is None:
+            return None
+        if seq[-1] <= th and seq[-2] <= th + 8.0:
+            return seq[-1]
+        return None
+
+    # ---------- 右側兩顆 ----------
+    def side(self):
+        """沿牆用的距離 (cm 或 None, 'right'/'rear')。"""
+        p = self.p
+        r, q = self.median('right'), self.median('rear')
+        if r is not None and r < p.min_valid:
+            r = None
+        if q is not None:
+            q -= p.rear_offset
+            if q < p.min_valid:
+                q = None
+        if r is None:
+            return q, 'rear' if q is not None else ''
+        if q is not None and r - q > p.rear_swap_diff:
+            return q, 'rear'  # 右前比右後遠很多：右前沒對到牆（缺口邊、斜打漏回波）
+        return r, 'right'
+
+    def pair_angle(self):
+        """右前、右後算的車頭偏角（度，+ = 車頭朝外／往左），讀數不可信回傳 None。"""
+        p = self.p
+        r, q = self.median('right'), self.median('rear')
+        if r is None or q is None:
+            return None
+        q -= p.rear_offset
+        lim = p.wall_dist + 30.0
+        if not (p.min_valid <= r <= lim and p.min_valid <= q <= lim) or abs(r - q) > p.rear_swap_diff:
+            return None
+        a = math.degrees(math.atan2(r - q, p.right_gap))
+        return a if abs(a) <= p.pair_max_deg else None
+
+    def wall_rel(self):
+        h = self.heading()
+        if h is not None and self.wall_ref is not None:
+            return wrap(h - self.wall_ref)
+        return self.pair_angle()
+
+    def update_wall_ref(self, dt):
+        h = self.heading()
+        if h is None:
             return
-        if words[0] == 'stop':
+        if self.wall_ref is None:
+            self.wall_ref = h
+        pa = self.pair_angle()
+        if pa is None or self.diag_state or abs(self.yaw_rate) > 10.0:
+            return
+        m = wrap(h - pa)
+        self.wall_ref = wrap(self.wall_ref + wrap(m - self.wall_ref) * min(1.0, dt / self.p.wall_ref_tau))
+
+    def head_ctrl(self, err, dt, trim):
+        """角度差 err（度，+ = 要往左）→ ang。積分只在差不多對準時累積。"""
+        p = self.p
+        if abs(err) < 5.0:
+            self.hold_i = clamp(self.hold_i + p.hold_ki * err * dt, -p.hold_i_max, p.hold_i_max)
+        return clamp(trim + self.hold_i + p.head_kp * err, -p.head_ang_max, p.head_ang_max)
+
+    # ---------- 指令 ----------
+    def command(self, text):
+        w = text.strip().split()
+        if not w:
+            return
+        if w[0] == 'stop':
             if self.gen is not None:
                 self.finish('stopped 手動停止')
-        elif words[0] == 'start':
-            if self.gen is not None:
-                self.get_logger().warn('已經在跑了')
-                return
-            first = int(words[1]) if len(words) > 1 and words[1].isdigit() else 1
-            last = int(words[2]) if len(words) > 2 and words[2].isdigit() else None
-            self.begin(first, last=last)
-        elif words[0] == 'wall':
-            if self.gen is not None:
-                self.get_logger().warn('已經在跑了')
-                return
+            return
+        if self.gen is not None:
+            self.get_logger().warn('已經在跑了')
+            return
+        if w[0] == 'start':
+            first = int(w[1]) if len(w) > 1 and w[1].isdigit() else 1
+            last = int(w[2]) if len(w) > 2 and w[2].isdigit() else None
+            self.begin(first, last)
+        elif w[0] == 'wall':
             try:
-                limit = float(words[1]) if len(words) > 1 else self.p.step_timeout_s
+                limit = float(w[1]) if len(w) > 1 else self.p.step_timeout_s
             except ValueError:
                 limit = self.p.step_timeout_s
-            self.begin(1, wall_test=limit)
+            self.begin(1, None, [(f'沿牆測試（右 {self.p.wall_dist:.0f} cm，最多 {limit:.0f}s）',
+                                  lambda: self.drive_wall(self.p.front_stop, limit=limit))])
+        elif w[0] == 'calib':
+            self.begin(1, None, [('量右後 − 右前（車子要跟右牆平行、靜止）', self.calib_rear)], fan=False)
 
     # ---------- 動作（generator：每 50ms 產生一組 lin, ang） ----------
     def pause(self, s):
@@ -222,165 +348,324 @@ class Mission(Node):
         while time.monotonic() - t0 < s:
             yield 0.0, 0.0
 
-    def drive(self, mode, stop_front, setpoint=None, expect=None, back_to=None, limit=None):
-        """mode：wall（右側維持 setpoint）、hold（右側維持這一步開始時的讀數）、center（左右置中）。"""
+    def brake(self):
+        self.pub_brake.publish(Empty())
+
+    def arm_guard(self, cm):
+        self.guard_hit = None
+        self.pub_guard.publish(Float32(data=float(cm)))
+
+    def check_timeout(self, t0):
+        if time.monotonic() - t0 > self.p.step_timeout_s:
+            raise Abort('這一步超時（卡住？）')
+
+    def drive_wall(self, stop_front, until=None, limit=None):
+        """沿牆。回傳停下的原因：'front'（前牆）、'until'、'time'。"""
         p = self.p
-        if mode == 'hold':
-            r = self.cur('right')
-            setpoint = r if r is not None and abs(r - expect) <= 15 else expect
-            self.get_logger().info(f'  維持右側 {setpoint:.1f} cm（預期 {expect:.1f}）')
-        t0 = time.monotonic()
-        self.wall_seen = t0
+        brake_at = stop_front + p.brake_lead
+        self.wall_ref = self.seg_heading if (self.seg_heading is not None and self.imu_ok()) else self.heading()
+        self.seg_heading = None
+        self.diag_state = 0
+        self.arm_guard(brake_at)
+        t0 = t_prev = time.monotonic()
+        far_since = None
+        diags = 0
+        reason = 'time'
         while True:
-            if mode in ('wall', 'hold') and p.wall_lost_s > 0 and time.monotonic() - self.wall_seen > p.wall_lost_s:
-                raise Abort(f'右側 {p.wall_lost_s:.1f}s 沒看到牆（歪太多或牆斷了）')
-            if limit is not None and time.monotonic() - t0 > limit:
+            now = time.monotonic()
+            dt, t_prev = now - t_prev, now
+            if limit is not None and now - t0 > limit:
                 self.stop_note = f'時間到（{limit:.0f}s）'
-                self.get_logger().info(f'  {self.stop_note}')
                 break
-            if time.monotonic() - t0 > p.step_timeout_s:
-                raise Abort('這一步超時（卡住？）')
-            f = self.cur('front')
-            v = self.approach_speed()
-            thr = stop_front + p.coast_cm + v * p.front_lead_s
-            if f is not None and f <= thr:
-                self.stop_note = f'前方 {f:.0f} cm ≤ {thr:.1f}（接近 {v:.0f} cm/s），停車'
-                self.get_logger().info(f'  {self.stop_note}')
+            if limit is None:
+                self.check_timeout(t0)
+            hit = self.guard_hit
+            if hit is None:
+                hit = self.front_hit(brake_at)
+                if hit is not None:
+                    self.brake()
+            if hit is not None:
+                rel = self.wall_rel()
+                if rel is not None and rel <= -p.diag_deg and diags < p.diag_max:
+                    diags += 1
+                    self.get_logger().info(f'  斜向右牆（車頭 {rel:+.0f}°）前方 {hit:.1f} cm：左轉回平行（第 {diags} 次）')
+                    self.diag_state = 2
+                    yield from self.pause(p.settle_s)
+                    if self.wall_ref is not None and self.imu_ok():
+                        yield from self.turn(0.0, base=self.wall_ref, log=False)
+                    else:
+                        yield from self.spin_time(-rel)
+                    self.diag_state = 0
+                    self.arm_guard(brake_at)
+                    t_prev = time.monotonic()
+                    continue
+                self.stop_note = f'前方 {hit:.1f} cm，停車'
+                reason = 'front'
                 break
-            lin = self.speed(f, stop_front)
-            lim = p.ang_ratio * lin
-            yield lin, clamp(self.steer(mode, setpoint), -lim, lim) + p.ang_trim
-        if back_to is not None:  # 轉角：吸口已經到位，倒退一點再轉，不然車角會刮牆
-            yield from self.pause(p.settle_s)
-            t1 = time.monotonic()
-            while time.monotonic() - t1 < 3.0:
-                f = self.cur('front')
-                if f is not None and f >= back_to:
+            if until is not None:
+                why = until()
+                if why:
+                    self.stop_note = why
+                    reason = 'until'
                     break
-                yield -p.lin_min, 0.0
-        yield from self.pause(p.settle_s)
-
-    def speed(self, f, stop_front):
-        p = self.p
-        if f is None:
-            return p.lin_max
-        k = clamp((f - stop_front) / p.slow_dist, 0.0, 1.0)
-        return p.lin_min + (p.lin_max - p.lin_min) * k
-
-    def steer(self, mode, setpoint):
-        p = self.p
-        if mode in ('wall', 'hold'):
-            r = self.median('right') if self.cur('right') is not None else None
-            if r is None or abs(r - setpoint) > p.valid_band:
-                return 0.0
-            self.wall_seen = time.monotonic()
-            want = clamp(-p.wall_kp * (r - setpoint), -p.wall_rate_max, p.wall_rate_max)
-            ang = -p.wall_kd * (self.slope('right') - want)
-        else:
-            if self.cur('left') is None or self.cur('right') is None:
-                return 0.0
-            l, r = self.median('left'), self.median('right')
-            if l is None or r is None:
-                return 0.0
-            ang = -(p.center_kp * (r - l + 2 * p.center_offset)
-                    + p.center_kd * (self.slope('right') - self.slope('left')))
-        return clamp(ang, -p.ang_max, p.ang_max)
-
-    def drive_exit(self):
-        """往西置中走出入口。缺口那邊前方看不到牆，所以照時間（exit_s）走。"""
-        p = self.p
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < p.exit_s:
+            self.update_wall_ref(dt)
+            ang = self.steer_wall(dt, far_since)
+            far_since = self.far_since
             f = self.cur('front')
-            if f is not None and f <= p.f_exit:
-                self.get_logger().info(f'  出口：前方 {f:.0f} cm，提早停')
-                break
-            lim = p.ang_ratio * p.lin_max
-            yield p.lin_max, clamp(self.steer('center', None), -lim, lim) + p.ang_trim
-        yield from self.pause(p.settle_s)
+            rel = self.dbg.get('rel')
+            if f is not None and f <= p.diag_front and rel is not None and rel <= -p.diag_deg:
+                self.diag_state = 1
+                ang = max(ang, p.diag_ang)
+            elif self.diag_state == 1:
+                self.diag_state = 0
+            yield p.lin_max, ang
+        self.get_logger().info(f'  {self.stop_note}')
+        self.arm_guard(0.0)
+        if reason != 'until':
+            yield from self.pause(p.settle_s)
+            f = self.cur('front')
+            if reason == 'front' and f is not None:
+                self.get_logger().info(f'  停穩後前方 {f:.1f} cm（目標 {stop_front:.0f}）')
+        return reason
 
-    def turn(self, deg, ref, expect=None):
-        """原地轉 deg 度（+ = 左轉），最後掃一段找 ref 超音波的最小值平台中點對準。"""
+    def steer_wall(self, dt, far_since):
         p = self.p
-        sign = 1.0 if deg > 0 else -1.0
-        sweep = min(p.sweep_deg, abs(deg))
-        t0 = time.monotonic()
-        t_spin = (abs(deg) - sweep) / p.spin_deg_per_s
-        while time.monotonic() - t0 < t_spin:
-            yield 0.0, sign * p.spin_speed
-        samples = []
-        t1 = time.monotonic()
-        t_sweep = 2 * sweep / p.sweep_deg_per_s
-        while time.monotonic() - t1 < t_sweep:
-            samples.append((time.monotonic(), self.ref(ref)))
-            yield 0.0, sign * p.sweep_speed
-        t_end = time.monotonic()
-        best = self.plateau_mid(samples, expect)
-        if best is None:
-            self.get_logger().warn(f'  轉彎：{ref} 掃不到{f"預期 {expect:.0f} cm 附近的" if expect else ""}牆，照時間轉完就走')
+        d, src = self.side()
+        if src != self.side_src:
+            if self.side_src and src:
+                self.get_logger().info(f'  右側距離改用 {"右後" if src == "rear" else "右前"}')
+            self.side_src = src
+        rel = self.wall_rel()
+        now = time.monotonic()
+        if d is not None and d > p.wall_seen_max:
+            d = None
+        if d is not None and rel is not None:
+            d *= math.cos(math.radians(rel))
+        self.far_since = None
+        if d is None:
+            want = 0.0
+        elif d > p.wall_dist + p.far_band:
+            self.far_since = far_since or now
+            want = -(p.approach_far_deg if now - self.far_since >= p.far_confirm_s else p.approach_deg)
+        elif d > p.wall_dist + p.wall_tol:
+            want = -p.approach_deg
+        elif d < p.wall_dist - p.wall_tol:
+            want = p.approach_deg
         else:
-            off = (best - (t1 + sweep / p.sweep_deg_per_s)) * p.sweep_deg_per_s
-            vals = [v for _, v in samples if v is not None]
-            self.get_logger().info(
-                f'  轉彎對準：最小 {min(vals):.1f} cm，偏差 {off:+.0f}°'
-                f'（+ = 名目轉太少，spin_deg_per_s 調小；− = 轉太多，調大）')
-            t2 = time.monotonic()
-            back = t_end - best
-            while time.monotonic() - t2 < back:
-                yield 0.0, -sign * p.sweep_speed
+            want = 0.0
+        self.dbg = {'wall_d': d, 'rel': rel, 'pair': self.pair_angle(), 'want': want}
+        if rel is None:
+            return p.ang_trim + self.hold_i  # 不知道車頭角度：直走
+        return self.head_ctrl(want - rel, dt, p.ang_trim)
+
+    def drive_straight(self, back, until, hold):
+        """直線（IMU 保持 hold 航向）。until() 回傳字串就停。"""
+        p = self.p
+        lin = -p.back_speed if back else p.lin_max
+        trim = p.back_trim if back else p.ang_trim
+        self.arm_guard(0.0)  # 解除上次急煞後「不准往前」的鎖
+        t0 = t_prev = time.monotonic()
+        errs = []
+        while True:
+            self.check_timeout(t0)
+            why = until()
+            if why:
+                self.stop_note = why
+                break
+            now = time.monotonic()
+            dt, t_prev = now - t_prev, now
+            h = self.heading()
+            if hold is None or h is None:
+                ang = trim + self.hold_i
+                self.dbg = {}
+            else:
+                e = wrap(hold - h)
+                errs.append(e)
+                ang = self.head_ctrl(e, dt, trim)
+                self.dbg = {'rel': -e}
+            yield lin, ang
+        self.brake()
+        self.get_logger().info(f'  {self.stop_note}；{time.monotonic() - t0:.1f}s' +
+                               (f'，航向差最大 {max(errs, key=abs):+.1f}°，積分 {self.hold_i:+.3f}' if errs else ''))
+        yield from self.pause(p.settle_s)
+        f = self.cur('front')
+        if f is not None:
+            self.get_logger().info(f'  停穩後前方 {f:.1f} cm')
+
+    def spin_time(self, deg):
+        p = self.p
+        s = 1.0 if deg > 0 else -1.0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < abs(deg) / p.spin_deg_per_s:
+            yield 0.0, s * p.spin_speed
         yield from self.pause(p.settle_s)
 
-    def plateau_mid(self, samples, expect):
-        tol = self.p.plateau_tol
-        win = None if expect is None else max(10.0, 0.2 * expect)
-        ok = [(t, v if v is not None and (win is None or abs(v - expect) <= win) else None) for t, v in samples]
-        vals = [v for _, v in ok if v is not None]
-        if len(vals) < 3:
+    def turn(self, deg, base=None, log=True):
+        """原地轉到 base + deg（base 預設 = 現在的航向；+ = 左轉）。"""
+        p = self.p
+        h = self.heading()
+        if h is None:
+            self.get_logger().warn(f'  轉彎：IMU 不能用，照時間轉 {deg:+.0f}°')
+            yield from self.spin_time(deg)
+            return
+        target = wrap((h if base is None else base) + deg)
+        self.seg_heading = target
+        todo = wrap(target - h)
+        s = 1.0 if (deg if deg != 0 else todo) >= 0 else -1.0
+        t0 = time.monotonic()
+
+        def remain():  # 還要轉幾度（往 s 方向為正）；範圍偏向轉的方向，轉 ±90 附近不會算成反方向
+            hh = self.heading()
+            if hh is None:
+                return None
+            return s * ((target - hh - s * 90.0 + 180.0) % 360.0 - 180.0 + s * 90.0)
+
+        last_r = abs(todo)
+        for speed, stop_at in ((p.spin_speed, p.turn_slow_deg), (p.spin_slow, p.turn_lead_deg)):
+            while True:
+                self.check_timeout(t0)
+                r = remain()
+                if r is None:  # 轉到一半 IMU 斷了：照時間轉完
+                    self.get_logger().warn(f'  轉彎中 IMU 斷了，剩約 {last_r:.0f}° 照時間轉')
+                    yield from self.spin_time(s * last_r)
+                    return
+                last_r = r
+                # 停下來還會轉「轉速 × turn_lag_s」那麼多，提早停
+                if r <= max(stop_at, abs(self.yaw_rate) * p.turn_lag_s):
+                    break
+                yield 0.0, s * speed
+        yield from self.pause(0.3)
+        # 補角度：慢轉的短脈衝，脈衝長度 = 差的角度 ÷ 「每秒脈衝轉幾度」（pulse_dps，每補一次就用實際轉的量更新，
+        # 跨轉彎保留）。停下後還會滑多少車車不一樣，直接學比猜停車延遲穩
+        for _ in range(p.turn_fix_max):
+            hh = self.heading()
+            if hh is None:
+                break
+            e = wrap(target - hh)
+            if abs(e) <= p.turn_tol:
+                break
+            dur = clamp(abs(e) / self.pulse_dps, 0.05, 0.5)
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < dur:
+                yield 0.0, math.copysign(p.spin_slow, e)
+            yield from self.pause(0.35)
+            h2 = self.heading()
+            if h2 is None:
+                break
+            moved = abs(wrap(h2 - hh))
+            if moved > 0.5:
+                self.pulse_dps = clamp(0.5 * self.pulse_dps + 0.5 * moved / dur, 10.0, 400.0)
+        hh = self.heading()
+        if log and hh is not None:
+            self.get_logger().info(f'  轉彎：目標 {target:+.1f}°，現在 {hh:+.1f}°（差 {wrap(hh - target):+.1f}°），'
+                                   f'{time.monotonic() - t0:.1f}s（補角度脈衝 {self.pulse_dps:.0f}°/s）')
+        yield from self.pause(p.settle_s)
+
+    def until_gap(self):
+        p = self.p
+        st = {'seen': None, 'armed': False, 'open': None}
+
+        def check():
+            now = time.monotonic()
+            far = p.wall_dist + p.gap_open
+            r, q = self.median('right'), self.median('rear')
+            near = any(v is not None and p.min_valid <= v <= far for v in (r, q))
+            if near:
+                st['open'] = None
+                st['seen'] = st['seen'] or now
+                if now - st['seen'] >= p.gap_arm_s and not st['armed']:
+                    st['armed'] = True
+                    self.get_logger().info('  看到西牆了，開始找入口缺口')
+                return None
+            st['seen'] = None
+            if not st['armed']:
+                return None
+            st['open'] = st['open'] or now
+            if now - st['open'] >= p.gap_confirm_s:
+                return f'右前、右後連續 {p.gap_confirm_s:.1f}s 都看不到牆（入口缺口）'
             return None
-        vmin = min(vals)
-        i = next(k for k, (_, v) in enumerate(ok) if v == vmin)
-        lo = hi = i
-        while lo > 0 and ok[lo - 1][1] is not None and ok[lo - 1][1] <= vmin + tol:
-            lo -= 1
-        while hi < len(ok) - 1 and ok[hi + 1][1] is not None and ok[hi + 1][1] <= vmin + tol:
-            hi += 1
-        return (ok[lo][0] + ok[hi][0]) / 2
+        return check
+
+    def drive_to_gap(self):
+        p = self.p
+        reason = yield from self.drive_wall(p.front_stop, until=self.until_gap())
+        if reason == 'front':
+            raise Abort('沿西牆走到南牆了，沒找到入口缺口')
+        wall = self.wall_ref
+        if p.gap_extra_s > 0:
+            t0 = time.monotonic()
+            yield from self.drive_straight(False, lambda: '多走 gap_extra_s' if time.monotonic() - t0 >= p.gap_extra_s
+                                           else None, wall)
+        else:
+            self.brake()
+            yield from self.pause(p.settle_s)
+        self.seg_heading = wall
+
+    def step_go(self):
+        self.hold_heading = self.heading()
+        yield from self.drive_straight(False, lambda: self.front_reach(self.p.go_stop_front, True,
+                                                                     int(self.p.go_confirm_n)), self.hold_heading)
+
+    def step_back(self):
+        p = self.p
+        hold = self.hold_heading if self.hold_heading is not None else self.heading()
+        self.hold_heading = hold
+        th = p.back_stop_front - p.brake_lead - p.confirm_lead
+        self.get_logger().info(f'  倒退到前方 {p.back_stop_front:.0f} cm（{th:.0f} 就煞車）')
+        yield from self.drive_straight(True, lambda: self.front_reach(th, False, 2), hold)
+
+    def step_exit(self):
+        p = self.p
+        t0 = time.monotonic()
+        hold = self.seg_heading if self.seg_heading is not None else self.heading()
+
+        def until():
+            if time.monotonic() - t0 >= p.exit_s:
+                return f'時間到（{p.exit_s:.0f}s）'
+            f = self.cur('front')
+            return f'前方 {f:.0f} cm，提早停' if f is not None and f <= p.f_exit else None
+        yield from self.drive_straight(False, until, hold)
+
+    def left_turn(self):
+        yield from self.turn(90.0, base=self.wall_ref if self.imu_ok() else None)
+
+    def calib_rear(self):
+        diffs = []
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3.0:
+            r, q = self.cur('right'), self.cur('rear')
+            if r is not None and q is not None:
+                diffs.append(q - r)
+            yield 0.0, 0.0
+        if len(diffs) < 10:
+            raise Abort('右前或右後讀不到')
+        diffs.sort()
+        med = diffs[len(diffs) // 2]
+        self.stop_note = f'右後 − 右前 = {med:+.1f} cm（mission.yaml 的 rear_offset 設成這個，現在是 {self.p.rear_offset:+.1f}）'
+        self.get_logger().info(self.stop_note)
 
     # ---------- 路線 ----------
     def route(self):
-        """回傳 [(名稱, 產生 generator 的函式)]。數字推導見 docs/architecture.md §3。"""
         p = self.p
-        W, a, b, nr = p.arena, p.a, p.b, p.nozzle_right
-        corner_r = p.f_turn + a - b                    # 轉角倒退、左轉完，右側到新牆的距離
-        f_jog = p.jog_x - a - (b - nr)                 # 往西停在這裡，右轉完吸口 x = jog_x
-        hold_n = p.f_tr + a - b                        # 東牆停下左轉完，右側到北牆
-        hold_e = W - f_jog - a - b                     # 右轉朝北後，右側到東牆
-        f_mid = 150.0 - a + (b - nr)                   # 西牆往南停在這裡，左轉完吸口 y = 150
-        f_center = W - p.center_pass_x - p.nozzle_front
+        wall = lambda: self.drive_wall(p.front_stop)
         return [
-            ('朝東，左右置中', lambda: self.drive('center', W - p.r_set - p.start_margin - a - b)),
-            ('右轉朝南（對準南牆）', lambda: self.turn(-90, 'front', 150.0 - a)),
-            ('沿西牆往南（BL）', lambda: self.drive('wall', p.f_corner, p.r_set, back_to=p.f_turn)),
-            ('左轉朝東', lambda: self.turn(90, 'right', corner_r)),
-            ('沿南牆往東（BL、BR）', lambda: self.drive('wall', p.f_corner, p.r_set, back_to=p.f_turn)),
-            ('左轉朝北', lambda: self.turn(90, 'right', corner_r)),
-            ('沿東牆往北（BR），停在 TR 前', lambda: self.drive('wall', p.f_tr, p.r_set)),
-            ('左轉朝西', lambda: self.turn(90, 'right', hold_n)),
-            ('貼北牆往西（繞過 TR）', lambda: self.drive('hold', f_jog, expect=hold_n)),
-            ('右轉朝北', lambda: self.turn(-90, 'right', hold_e)),
-            ('往北到北牆', lambda: self.drive('hold', p.f_corner, expect=hold_e, back_to=p.f_turn)),
-            ('左轉朝西', lambda: self.turn(90, 'right', corner_r)),
-            ('沿北牆往西（TL）', lambda: self.drive('wall', p.f_corner, p.r_set, back_to=p.f_turn)),
-            ('左轉朝南', lambda: self.turn(90, 'right', corner_r)),
-            ('沿西牆往南（TL）到 y=150', lambda: self.drive('wall', f_mid, p.r_set)),
-            ('左轉朝東（對準南北牆）', lambda: self.turn(90, 'sum', W - p.b - p.c)),
-            ('朝東吸中間', lambda: self.drive('center', f_center)),
-            ('掉頭朝西', lambda: self.turn(180, 'sum', W - p.b - p.c)),
-            ('朝西出場', lambda: self.drive_exit()),
+            ('朝東吸中間', self.step_go),
+            ('倒退', self.step_back),
+            ('右轉朝南', lambda: self.turn(-90.0, base=self.hold_heading)),
+            ('沿西牆往南', wall),
+            ('左轉朝東（第 1 次）', self.left_turn),
+            ('沿南牆往東', wall),
+            ('左轉朝北（第 2 次）', self.left_turn),
+            ('沿東牆往北', wall),
+            ('左轉朝西（第 3 次）', self.left_turn),
+            ('沿北牆往西', wall),
+            ('左轉朝南（第 4 次）', self.left_turn),
+            ('沿西牆往南找入口', self.drive_to_gap),
+            ('右轉朝西（對準入口）', lambda: self.turn(-90.0, base=self.seg_heading)),
+            ('朝西出場', self.step_exit),
         ]
 
-    def run(self, first, steps=None):
-        steps = steps or self.route()
+    def run(self, first, steps):
         for i, (name, make) in enumerate(steps, 1):
             if i < first or i > self.last:
                 continue
@@ -390,26 +675,26 @@ class Mission(Node):
             yield from make()
 
     # ---------- 主迴圈 ----------
-    def begin(self, first, wall_test=None, last=None):
-        steps = None
-        self.stop_note = ''
-        if wall_test is not None:
-            p = self.p
-            steps = [(f'循牆測試（右側 {p.r_set:.0f} cm，前方 {p.wall_test_front:.0f} cm 停，最多 {wall_test:.0f}s）',
-                      lambda: self.drive('wall', p.wall_test_front, p.r_set, limit=wall_test))]
-        n = len(steps or self.route())
+    def begin(self, first, last, steps=None, fan=True):
+        steps = steps or self.route()
+        n = len(steps)
         if not 1 <= first <= n or (last is not None and not first <= last <= n):
             self.get_logger().warn(f'沒有第 {first}～{last or n} 步（1~{n}）')
             return
         self.last = last or n
-        missing = [k for k in self.us if self.cur(k) is None and not self.us[k]]
+        missing = [k for k in SENSORS if not self.us[k]]
         if missing:
             self.get_logger().warn(f'還沒收到超音波資料：{missing}（bridge 沒連上 Arduino？）')
             self.set_state(f'stopped 沒有超音波資料 {missing}')
             return
+        if not self.imu_ok():
+            self.get_logger().warn('IMU 不能用（/imu/status 不是 0 或沒資料）：轉彎改照時間、沿牆只用兩顆超音波')
+        self.reset_run_state()
         self.get_logger().info(f'開始（第 {first}～{self.last} 步）')
         self.t_start = time.monotonic()
-        self.pub_vac.publish(Bool(data=True))
+        self.fan = fan
+        if fan:
+            self.pub_vac.publish(Bool(data=True))
         self.last_fan = self.t_start
         self.pub_accel.publish(UInt16(data=int(self.p.accel_ms)))
         self.open_trace()
@@ -421,28 +706,39 @@ class Mission(Node):
             return
         try:
             self.trace = open(self.p.trace_file, 'w')
-            self.trace.write('t,step,front,left,right,right_med,right_slope,lin,ang\n')
+            self.trace.write('t,step,front,right,rear,side,src,wall_d,rel,pair,want,lin,ang,yaw,yaw_rate,diag\n')
         except OSError as e:
             self.get_logger().warn(f'trace 檔開不了：{e}')
 
     def log_trace(self, now, lin, ang):
         if self.trace is None:
             return
-        fmt = lambda v: '' if v is None else f'{v:.1f}'
-        self.trace.write(f'{now - self.t_start:.2f},{self.step[0]},{fmt(self.cur("front"))},'
-                         f'{fmt(self.cur("left"))},{fmt(self.cur("right"))},{fmt(self.median("right"))},{self.slope("right"):.1f},'
-                         f'{lin:.3f},{ang:.3f}\n')
+        f = lambda v: '' if v is None else f'{v:.1f}'
+        side, src = self.side()
+        d = self.dbg
+        self.trace.write(
+            f'{now - self.t_start:.2f},{self.step[0]},{f(self.cur("front"))},{f(self.cur("right"))},'
+            f'{f(self.cur("rear"))},{f(side)},{int(src == "rear")},{f(d.get("wall_d"))},{f(d.get("rel"))},'
+            f'{f(d.get("pair"))},{f(d.get("want"))},{lin:.3f},{ang:.3f},'
+            f'{"" if self.heading() is None else f"{self.heading():.2f}"},{self.yaw_rate:.1f},{self.diag_state}\n')
 
     def finish(self, state):
         self.gen = None
-        if self.trace is not None:
-            self.trace.close()
-            self.trace = None
-        self.pub_cmd.publish(Twist())  # 立刻停；之後不再發，bridge 0.3 秒沒指令也會停
-        if self.p.fan_off_at_end:
+        self.pub_cmd.publish(Twist())
+        self.arm_guard(0.0)
+        if self.p.fan_off_at_end and getattr(self, 'fan', True):
             self.pub_vac.publish(Bool(data=False))
         if self.prev_accel is not None:
             self.pub_accel.publish(UInt16(data=self.prev_accel))
+        if self.trace is not None:
+            self.trace.close()
+            self.trace = None
+            try:
+                d = os.path.join(os.path.dirname(self.p.trace_file), 'traces')
+                os.makedirs(d, exist_ok=True)
+                shutil.copy(self.p.trace_file, os.path.join(d, time.strftime('mission_trace_%Y%m%d-%H%M%S.csv')))
+            except OSError:
+                pass
         i, n, name = self.step
         if state.startswith('stopped'):
             state += f'（第 {i}/{n} 步 {name}）'
@@ -461,13 +757,11 @@ class Mission(Node):
         if self.gen is None:
             return
         now = time.monotonic()
-        stale = [k for k in self.us if not self.us[k] or now - self.us[k][-1][0] > self.p.sensor_timeout_s]
+        stale = [k for k in SENSORS if not self.us[k] or now - self.us[k][-1][0] > self.p.sensor_timeout_s]
         if stale:
             return self.finish(f'stopped 超音波沒有資料 {stale}')
         if self.mcu_status == 255:
             return self.finish('stopped Arduino 斷線')
-        if self.p.time_limit_s > 0 and now - self.t_start > self.p.time_limit_s:
-            return self.finish('stopped 超過時間限制')
         try:
             lin, ang = next(self.gen)
         except StopIteration:
@@ -475,7 +769,7 @@ class Mission(Node):
             return self.finish(f'done {now - self.t_start:.1f}s{note}')
         except Abort as e:
             return self.finish(f'stopped {e}')
-        except Exception as e:  # 程式錯誤也要停車，不要讓節點掛掉
+        except Exception as e:  # 程式錯誤也要停車
             self.get_logger().error(traceback.format_exc())
             return self.finish(f'stopped 程式錯誤 {type(e).__name__}: {e}')
         msg = Twist()
@@ -483,7 +777,7 @@ class Mission(Node):
         msg.angular.z = float(ang)
         self.pub_cmd.publish(msg)
         self.log_trace(now, lin, ang)
-        if now - self.last_fan > 2.0:  # 網頁關掉時 teleop 會關風扇，這裡定期補開
+        if self.fan and now - self.last_fan > 2.0:  # 網頁關掉時 teleop 會關風扇，這裡定期補開
             self.pub_vac.publish(Bool(data=True))
             self.last_fan = now
         self.write_state()

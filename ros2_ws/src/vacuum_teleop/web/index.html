@@ -18,7 +18,7 @@
   #car { width: 40px; height: 40px; }
   #rate { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   #stats { top: 10px; left: 10px; font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; }
-  #sonar { display: grid; grid-template-columns: repeat(3, 4.2em); grid-template-rows: auto auto; align-items: center;
+  #sonar { display: grid; grid-template-columns: repeat(3, 4.6em); grid-template-rows: auto auto auto; align-items: center;
            justify-items: center; margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.2); }
   #sonar b { font-size: 15px; }
   #sonar .car { width: 22px; height: 30px; border: 2px solid var(--dim); border-radius: 5px 5px 3px 3px; position: relative; }
@@ -81,9 +81,10 @@
   <div>Pi↔Nano：<span id="rttMcu">--</span> ms</div>
   <div id="cmdTxt">指令：0 / 0</div>
   <div id="misTxt" title="自走任務狀態（menu.sh 按 3 開始/停止；網頁推搖桿或按停止也會停）">自走：--</div>
-  <div id="sonar" title="超音波距離（cm）。— = 沒回波（太遠或沒接），-- = 沒有資料">
+  <div id="sonar" title="超音波距離（cm）：前、右前、右後（12-05 起左側那顆搬到右後）。— = 沒回波（太遠或沒接），-- = 沒有資料">
     <span></span><b id="usFront">--</b><span></span>
-    <b id="usLeft">--</b><span class="car"></span><b id="usRight">--</b>
+    <span></span><span class="car"></span><b id="usRight">--</b>
+    <span></span><span></span><b id="usRear">--</b>
   </div>
 </div>
 
@@ -176,7 +177,7 @@ connect();
 
 // ---------- 遙測 ----------
 const ST = { 0: ['正常', 'var(--ok)'], 1: ['IMU 校正中，請勿移動', 'var(--warn)'],
-             2: ['IMU 錯誤（檢查接線）', 'var(--bad)'], 255: ['斷線或沒有回應', 'var(--bad)'] };
+             2: ['IMU 錯誤（Pi I2C 接線）', 'var(--bad)'], 255: ['斷線或沒有回應', 'var(--bad)'] };
 let yaw = 0;
 function showTelemetry(m) {
   yaw = m.yaw;
@@ -199,9 +200,9 @@ function showTelemetry(m) {
 }
 // 超音波：cm；-1 = 沒回波，null = 沒資料。越近越紅
 function showSonar(us) {
-  for (const [k, id] of [['front', 'usFront'], ['left', 'usLeft'], ['right', 'usRight']]) {
+  for (const [k, id] of [['front', 'usFront'], ['right', 'usRight'], ['rear', 'usRear']]) {
     const cm = us ? us[k] : null, el = $(id);
-    el.textContent = cm == null ? '--' : cm < 0 ? '—' : cm + ' cm';
+    el.textContent = cm == null ? '--' : cm < 0 ? '—' : cm.toFixed(1) + ' cm';
     el.style.color = cm == null || cm < 0 ? 'var(--dim)' : cm < 10 ? 'var(--bad)' : cm < 25 ? 'var(--warn)' : 'var(--fg)';
   }
 }

@@ -14,7 +14,7 @@ WebSocket 要帶 ?k=<token> 才接受，所以沒密碼的人不能直接連 /ws
                   {"t":"guide","cfg":{...}}（看紙片模式的吸嘴參考線參數，見 GUIDE）
 相機搖臂模式的角度存在 presets_file（預設 /ws/camera_presets.json = ros2_ws/camera_presets.json，不進 git），
 啟動時自動轉到「巡航」。
-伺服器 -> 瀏覽器  {"t":"tel",...} 25Hz（us = 超音波 {front,left,right} cm，-1 沒回波、null 沒資料；mis = 自走狀態）           {"t":"pong","id":n}   {"t":"log","msg":...}
+伺服器 -> 瀏覽器  {"t":"tel",...} 25Hz（us = 超音波 {front,right,rear}（前、右前、右後）cm，-1 沒回波、null 沒資料；mis = 自走狀態）           {"t":"pong","id":n}   {"t":"log","msg":...}
 """
 import asyncio
 import base64
@@ -72,7 +72,7 @@ class Teleop(Node):
         # cam = 韌體回報的搖臂角度（-1 放鬆、None 未知），camp = 各模式角度
         self.state = {'yaw': 0.0, 'rate': 0.0, 'st': 255, 'rtt': None, 'vac': False, 'acc': None,
                       'cam': None, 'camt': self.cam_target, 'camp': self.presets, 'camm': self.cam_mode,
-                      'guide': self.guide, 'us': {'front': None, 'left': None, 'right': None},
+                      'guide': self.guide, 'us': {'front': None, 'right': None, 'rear': None},
                       'mis': None}
         self.us_time = {k: 0.0 for k in self.state['us']}
         self.logs = []
@@ -82,7 +82,11 @@ class Teleop(Node):
 
         self.create_subscription(Float32, 'imu/yaw', lambda m: self.state.update(yaw=m.data), 10)
         self.create_subscription(Float32, 'imu/yaw_rate', lambda m: self.state.update(rate=m.data), 10)
-        self.create_subscription(UInt8, 'mcu/status', lambda m: self.state.update(st=m.data), 10)
+        # 狀態：Arduino 斷線（255）優先，不然看 Pi 上 imu_node 的 /imu/status（12-05 起 IMU 接 Pi）
+        self.mcu_st, self.imu_st = 255, 2
+        self.create_subscription(UInt8, 'mcu/status', lambda m: self.on_st(mcu=m.data), 10)
+        self.create_subscription(UInt8, 'imu/status', lambda m: self.on_st(imu=m.data),
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(Float32, 'mcu/rtt_ms', lambda m: self.state.update(rtt=m.data), 10)
         self.create_subscription(String, 'mcu/log', lambda m: self.logs.append(m.data), 10)
         for name in self.state['us']:
@@ -102,9 +106,16 @@ class Teleop(Node):
         self.zero_client = self.create_client(Trigger, 'imu/zero')
         self.create_timer(0.05, self.publish_cmd)
 
+    def on_st(self, mcu=None, imu=None):
+        if mcu is not None:
+            self.mcu_st = mcu
+        if imu is not None:
+            self.imu_st = imu
+        self.state['st'] = 255 if self.mcu_st == 255 else self.imu_st
+
     def on_range(self, name, m):
         # 網頁收到的是 cm；-1 = 沒回波（太遠、沒接），None = 沒有資料
-        self.state['us'][name] = -1 if math.isinf(m.range) or math.isnan(m.range) else round(m.range * 100)
+        self.state['us'][name] = -1 if math.isinf(m.range) or math.isnan(m.range) else round(m.range * 100, 1)
         self.us_time[name] = time.monotonic()
 
     def mission_running(self):

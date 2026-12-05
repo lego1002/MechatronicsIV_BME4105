@@ -4,16 +4,19 @@
       /vacuum/cmd    std_msgs/Bool         吸塵器開關
       /motor/accel_ms std_msgs/UInt16      加速時間（PWM 0→255 的 ms，0 = 不限制）；Nano 重開後會自動補送
       /camera/tilt_cmd std_msgs/Int16      相機搖臂角度 0~180（-1 = 放鬆）；Nano 重開後會自動補送
-發布  /imu/yaw        std_msgs/Float32      航向角（度，-180~180，逆時針為正）
-      /imu/yaw_rate   std_msgs/Float32      角速度（度/秒）
-      /mcu/status     std_msgs/UInt8        0 正常 / 1 IMU 校正中 / 2 IMU 錯誤 / 255 序列埠斷線
+      /motor/front_guard std_msgs/Float32  前方急煞距離 cm（→ W mm，0 = 關）：Arduino 看到前方 ≤ 這個就自己煞車
+      /motor/brake    std_msgs/Empty        短路煞車（→ X）
+發布  /imu/yaw        std_msgs/Float32      航向角（只有 imu_from_mcu = true 才發；12-05 起 IMU 接 Pi，由 imu_node 發）
+      /imu/yaw_rate   std_msgs/Float32      角速度（同上）
+      /mcu/status     std_msgs/UInt8        0 正常 / 1 IMU 校正中 / 2 IMU 錯誤 / 255 序列埠斷線（IMU 在 Pi 上時只有 0 / 255）
+      /motor/guard_stop std_msgs/Float32    Arduino 前方急煞了（當時前方 cm，韌體「L guard stop 24.7」）
       /mcu/log        std_msgs/String       韌體的 L 訊息
       /mcu/rtt_ms     std_msgs/Float32      Pi <-> Nano 來回延遲
       /vacuum/state   std_msgs/Bool         吸塵器實際狀態（以韌體回報為準，latched）
       /motor/accel_state std_msgs/UInt16    韌體回報的實際加速時間 ms（latched）
       /camera/tilt    std_msgs/Int16        韌體回報的相機搖臂目標角度（-1 = 放鬆，latched）
-      /range/front、/range/left、/range/right  sensor_msgs/Range  超音波距離（公尺，沒回波 = +inf）
-服務  /imu/zero       std_srvs/Trigger      航向角歸零（車子要靜止 2 秒）
+      /range/front、/range/right、/range/rear  sensor_msgs/Range  超音波 前、右前、右後（公尺，沒回波 = +inf）
+服務  /imu/zero       std_srvs/Trigger      航向角歸零（只有 imu_from_mcu = true；不然是 imu_node 提供）
 """
 import threading
 import time
@@ -26,7 +29,7 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import Range
-from std_msgs.msg import Bool, Float32, Int16, String, UInt8, UInt16
+from std_msgs.msg import Bool, Empty, Float32, Int16, String, UInt8, UInt16
 from std_srvs.srv import Trigger
 
 
@@ -41,9 +44,12 @@ class Bridge(Node):
         self.accel_ms = self.declare_parameter('accel_ms', 800).value
         self.decel_ms = self.declare_parameter('decel_ms', 300).value
         self.cam_deg = None  # 最後一次要求的相機搖臂角度，Nano 重開後補送
+        # 12-05 起 MPU6050 接 Pi（imu_node），韌體 D 的航向／角速度是 0，不要發，不然會跟 imu_node 打架
+        self.imu_from_mcu = self.declare_parameter('imu_from_mcu', False).value
 
-        self.pub_yaw = self.create_publisher(Float32, 'imu/yaw', 10)
-        self.pub_rate = self.create_publisher(Float32, 'imu/yaw_rate', 10)
+        if self.imu_from_mcu:
+            self.pub_yaw = self.create_publisher(Float32, 'imu/yaw', 10)
+            self.pub_rate = self.create_publisher(Float32, 'imu/yaw_rate', 10)
         self.pub_status = self.create_publisher(UInt8, 'mcu/status', 10)
         self.pub_log = self.create_publisher(String, 'mcu/log', 10)
         self.pub_rtt = self.create_publisher(Float32, 'mcu/rtt_ms', 10)
@@ -56,10 +62,14 @@ class Bridge(Node):
         self.create_subscription(Bool, 'vacuum/cmd', self.on_vacuum, 10)
         self.pub_cam = self.create_publisher(Int16, 'camera/tilt', latched)
         self.create_subscription(Int16, 'camera/tilt_cmd', self.on_cam, 10)
-        self.create_service(Trigger, 'imu/zero', self.on_zero)
-        # 超音波：D 訊息的欄位位置（前 2、右 3、左 6，左是後來加在最後面的）
+        if self.imu_from_mcu:
+            self.create_service(Trigger, 'imu/zero', self.on_zero)
+        self.create_subscription(Float32, 'motor/front_guard', self.on_guard, 10)
+        self.create_subscription(Empty, 'motor/brake', lambda m: self.write('X'), 10)
+        self.pub_guard_stop = self.create_publisher(Float32, 'motor/guard_stop', 10)
+        # 超音波：D 訊息的欄位位置（前 2、右前 3、右後 6；第 6 欄 12-05 前是左側，wiring.pdf 改成右後）
         self.pub_range = {name: (idx, self.create_publisher(Range, f'range/{name}', 10))
-                          for name, idx in (('front', 2), ('right', 3), ('left', 6))}
+                          for name, idx in (('front', 2), ('right', 3), ('rear', 6))}
 
         self.ser = None
         self.write_lock = threading.Lock()
@@ -120,7 +130,7 @@ class Bridge(Node):
             if idx >= len(f):
                 continue  # 舊韌體沒有這一欄
             try:
-                cm = int(f[idx])
+                cm = float(f[idx])  # 12-05 起韌體送 cm 一位小數（以前是整數）
             except ValueError:
                 continue
             msg = Range()
@@ -152,8 +162,9 @@ class Bridge(Node):
             if len(f) < 5:
                 return
             try:
-                self.pub_yaw.publish(Float32(data=float(f[0])))
-                self.pub_rate.publish(Float32(data=float(f[1])))
+                if self.imu_from_mcu:
+                    self.pub_yaw.publish(Float32(data=float(f[0])))
+                    self.pub_rate.publish(Float32(data=float(f[1])))
                 self.pub_status.publish(UInt8(data=int(f[4])))
             except ValueError:
                 pass
@@ -172,6 +183,11 @@ class Bridge(Node):
             elif parts[1].startswith('ramp accel '):  # 「L ramp accel 800 decel 300 ms」
                 try:
                     self.pub_accel.publish(UInt16(data=int(parts[1].split()[2])))
+                except (ValueError, IndexError):
+                    pass
+            elif parts[1].startswith('guard stop '):  # 「L guard stop 24.7」
+                try:
+                    self.pub_guard_stop.publish(Float32(data=float(parts[1].split()[2])))
                 except (ValueError, IndexError):
                     pass
             elif parts[1].startswith('cam '):  # 「L cam 90」「L cam off」
@@ -209,6 +225,10 @@ class Bridge(Node):
     def send_cam(self):
         if self.cam_deg is not None:
             self.write(f'C {self.cam_deg}')
+
+    def on_guard(self, msg):
+        cm = msg.data if math.isfinite(msg.data) else 0.0
+        self.write(f'W {int(round(max(0.0, min(400.0, cm)) * 10))}')
 
     def send_cmd(self):
         v, w = self.cmd if time.monotonic() - self.cmd_time < self.cmd_timeout else (0, 0)

@@ -105,12 +105,14 @@ toggle_mission() {
     running*) mission_send stop; echo "已送出停止" ;;
     "") echo "自走節點還沒啟動（ROS2 剛開的話等 10–30 秒）" ;;
     *)
-      echo "車子放在入口 (0,150) 朝東、輪子著地、風扇會自動開。"
-      echo "循牆測試：車子右邊貼牆（約 8 cm）朝前放好，輸入 w（或 w 秒數，預設 30 秒）。"
-      read -r -p "Enter = 從第 1 步開始，輸入數字 = 從那一步開始（分段測試），w = 循牆測試，其他 = 取消：" ans
+      echo "車子放在入口朝東（前超音波在入口線上）、輪子著地、風扇會自動開。14 步：1 吸中間 2 倒退 3 右轉 4–11 沿牆繞一圈 12 找入口 13 右轉 14 出場"
+      echo "沿牆測試：車子右邊離牆約 15 cm 朝前放好，輸入 w（或 w 秒數，預設 30 秒）。"
+      echo "量右後偏差：車子跟右牆平行放好、不要動，輸入 c。"
+      read -r -p "Enter = 全程，數字 = 從那一步開始，「數字 數字」= 只跑那幾步，w = 沿牆測試，c = 量右後偏差，其他 = 取消：" ans
       if [ -z "$ans" ]; then mission_send start
-      elif [[ "$ans" =~ ^[0-9]+$ ]]; then mission_send "start $ans"
+      elif [[ "$ans" =~ ^[0-9]+( +[0-9]+)?$ ]]; then mission_send "start $ans"
       elif [[ "$ans" =~ ^w\ *([0-9]*)$ ]]; then mission_send "wall ${BASH_REMATCH[1]}"
+      elif [ "$ans" = c ]; then mission_send calib
       else echo "取消"; return; fi
       sleep 1
       m=$(mission_state)

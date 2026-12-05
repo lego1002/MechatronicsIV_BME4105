@@ -15,6 +15,17 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   **2026-12-04 car tests (stage 1 single wall, `docs/v3/循牆驗證.md`):** not passing yet. Car drifts left on its own
   (wheel asymmetry), so `ang_trim` −0.015 was added and `wall_kd` went 0.004 → 0.012; untested. After each run the user
   says "跑完了": read `ros2_ws/log/mission_trace.csv` + `./ros2_ws/check_trace.py` yourself and log it in `docs/v3/測試紀錄.md`.
+  **2026-12-05 evening: new Pi, fresh clone at a70c56f; all 12-04/12-05 afternoon work (never pushed, incl. commit 9b5ac45)
+  was lost. `Chatlog.txt` (untracked) is the user's copy of that afternoon session. Rebuilt from it + new user requests:**
+  wiring per `wiring.pdf` except front/rear swapped (user saw it on the web page): front US ECHO D6/TRIG D8 (right-front corner, facing forward), right-front D3/D7,
+  **right-rear ECHO D2/TRIG D4 (the old left sensor, 10 cm behind right-front)**, fan D5 + relay D12, servo D11, **MPU6050 on the Pi I2C**
+  (`/dev/i2c-1` 0x68, WHO_AM_I 0x70; `IMU_ON_MCU 0` in firmware; `vacuum_bridge/imu_node.py` publishes /imu/yaw, /imu/yaw_rate,
+  /imu/status, service /imu/zero; run.sh passes /dev/i2c-1). Firmware: `D` distances are cm with one decimal (field 7 = right-rear),
+  `W <mm>` front guard (brake when reading ≤ guard and previous ≤ guard+80 mm, then block forward until next W), `X` = 200 ms short brake.
+  Bridge: /range/{front,right,rear}, /motor/front_guard, /motor/brake, /motor/guard_stop; no /imu/* unless `imu_from_mcu`.
+  Mission rewritten (14 steps, see docs/architecture.md §3): wall 15 cm, front stop 15 cm (user 12-05 evening), heading from IMU with
+  wall direction corrected by the right pair (atan(diff/10)), `rear_offset` via `calib` (menu 3 → c), IMU turns with learned correction pulses.
+  Offline sim only (scratchpad, lost on reboot). The vacuum-pio image had to be built on this Pi. First live check: right-front jumps 84 ↔ 4–8 cm.
 
 ## Conventions
 

@@ -12,5 +12,6 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    entry_points={'console_scripts': ['bridge = vacuum_bridge.bridge_node:main']},
+    entry_points={'console_scripts': ['bridge = vacuum_bridge.bridge_node:main',
+                                        'imu = vacuum_bridge.imu_node:main']},
 )

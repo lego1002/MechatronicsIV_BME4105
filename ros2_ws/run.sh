@@ -17,6 +17,13 @@ else
   echo "⚠ 找不到 Arduino Nano / Nucleo，bridge 會一直重試連線"
 fi
 
+# MPU6050 接在 Pi 的 I2C（12-05 起）：/dev/i2c-1 群組是 dialout
+if [ -e /dev/i2c-1 ]; then
+  DEV_ARGS+=(--device=/dev/i2c-1 --group-add "$(getent group "$(stat -c %G /dev/i2c-1)" | cut -d: -f3)")
+else
+  echo "⚠ 沒有 /dev/i2c-1（Pi 的 I2C 沒開？），IMU 讀不到"
+fi
+
 # 網頁遙控密碼：存在 ros2_ws/teleop_password（不進 git），第一次執行自動產生，要改就直接編輯這個檔
 [ -f teleop_password ] || { (umask 077; head -c 6 /dev/urandom | base64 | tr -d '/+=' > teleop_password); }
 export TELEOP_PASSWORD=$(tr -d '\n' < teleop_password)
