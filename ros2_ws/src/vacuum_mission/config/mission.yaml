@@ -14,7 +14,7 @@ mission:
     wall_dist: 15.0   # 右側保持 15 cm（12-05 使用者）
     front_stop: 15.0   # 前方 15 cm 停車、左轉（12-05 晚上使用者，原本 20）
     brake_lead: 5.0   # 停車距離多抓這麼多（Arduino 在 front_stop + 這個 煞車，煞完還會滑 3.5–7.5 cm）。停穩比目標近就加大
-    wall_tol: 1.0   # 離 wall_dist ± 這個以內保持平行
+    wall_kp_deg: 1.5   # 離牆差 1 cm → 車頭朝牆／朝外幾度（連續，最多 approach_deg）。12-06 前是 ±8°／0 三段式 → 蛇行 ±12°、週期 3 s。還蛇行就減小，靠不回來就加大
     approach_deg: 8.0   # 離牆稍遠／稍近：車頭朝牆／朝外這麼多度
     approach_far_deg: 15.0   # 離牆 > wall_dist + far_band 連續 far_confirm_s：朝牆 15° 靠回來
     far_band: 5.0
@@ -40,6 +40,8 @@ mission:
     # ---- 路線 ----
     go_stop_front: 135.0   # 第 1 步：前方連續 go_confirm_n 筆（不同的）讀數都 < 這個才停（超音波偶爾跳極端值）
     go_confirm_n: 3
+    go_spread: 15.0   # 第 1 步：確認的那幾筆彼此最多差這麼多（12-06 前方在 290 cm 時跳出 83–118 → 第 1 步只走 40 cm 就停）
+    go_vmax: 50.0   # 第 1 步：比「出發時前方 − 這個 × 秒」還近的讀數當假的（實際約 31 cm/s）
     back_stop_front: 265.0   # 第 2 步：倒退到前方 ≈ 這個（不限時間），在 這個 − brake_lead − confirm_lead 就煞
     confirm_lead: 8.0
     gap_open: 40.0   # 第 12 步：右前、右後都 > wall_dist + 這個（或沒回波）連續 gap_confirm_s → 入口

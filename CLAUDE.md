@@ -26,6 +26,8 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   Mission rewritten (14 steps, see docs/architecture.md §3): wall 15 cm, front stop 15 cm (user 12-05 evening), heading from IMU with
   wall direction corrected by the right pair (atan(diff/10)), `rear_offset` via `calib` (menu 3 → c), IMU turns with learned correction pulses.
   Offline sim only (scratchpad, lost on reboot). The vacuum-pio image had to be built on this Pi. First live check: right-front jumps 84 ↔ 4–8 cm.
+  **2026-12-06 00:12 first full 14-step run** (logged in `docs/v3/測試紀錄.md`): all steps done, turns ±3°, corner stops 12–16 cm. Step 1 stopped after
+  40 cm on false front readings (fixed: `go_spread`, `go_vmax`); wall-follow snaked ±12° (3-level want → continuous `wall_kp_deg` 1.5). Both untested.
 
 ## Conventions
 

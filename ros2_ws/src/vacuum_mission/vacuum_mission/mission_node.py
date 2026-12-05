@@ -2,7 +2,8 @@
 
 12-05 下午那版（Chatlog.txt）沒存到，這是照 Chatlog 的最後狀態和使用者 12-05 晚上的要求重新寫的：
   路線 14 步（docs/architecture.md §3）
-    1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front」才停
+    1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front」才停；
+       這幾筆彼此要差 ≤ go_spread，而且不能比「出發時前方 − go_vmax × 時間」還近（12-06 被 83–118 cm 假讀數提早停）
     2  倒退（不掉頭）：IMU 保持航向，倒退到前方 ≈ back_stop_front（連兩筆確認），不限時間
     3  右轉朝南（IMU −90°）
     4  沿西牆往南   5 左轉   6 沿南牆往東   7 左轉   8 沿東牆往北   9 左轉   10 沿北牆往西   11 左轉
@@ -15,7 +16,7 @@
                       之後用右前、右後兩顆（相距 right_gap 10 cm）算的偏角慢慢修正（wall_ref_tau）
            IMU 不能用 → 直接用兩顆算的偏角
          想要的角度：離牆 > wall_dist + far_band（連續 far_confirm_s）朝牆 approach_far_deg，
-                     > wall_dist + wall_tol 朝牆 approach_deg，< wall_dist − wall_tol 朝外 approach_deg，其他平行
+                     其他 = wall_kp_deg × (離牆 − wall_dist)，限制在 ±approach_deg（12-06 前是 ±8° / 0 三段，會蛇行）
          ang = ang_trim + 積分 + head_kp × (想要 − rel)，限制在 ±head_ang_max
          右前沒回波、讀數 < min_valid，或兩顆差 > rear_swap_diff 而右後比較近 → 改用右後的距離
   斜向   前方超音波裝在右前角、朝前：車頭朝右牆 ≥ diag_deg 而前方 ≤ diag_front → 往左 diag_ang；
@@ -61,7 +62,7 @@ DEFAULTS = {
     'wall_dist': 15.0,       # 右側保持這個 cm（12-05 使用者）
     'front_stop': 15.0,      # 前方到這個 cm 停車左轉（12-05 晚上使用者：15）
     'brake_lead': 5.0,       # 停車距離多抓這麼多（煞車後還會滑，12-05 實測 3.5–7.5 cm）
-    'wall_tol': 1.0,         # 離 wall_dist ± 這個以內算到了，保持平行
+    'wall_kp_deg': 1.5,      # 離牆差 1 cm → 車頭朝牆／朝外幾度（連續，取代 12-06 前的 ±wall_tol 三段式）
     'approach_deg': 8.0,
     'approach_far_deg': 15.0,
     'far_band': 5.0,
@@ -85,6 +86,8 @@ DEFAULTS = {
     # 路線
     'go_stop_front': 135.0,  # 第 1 步：前方連續 go_confirm_n 筆 < 這個才停
     'go_confirm_n': 3,
+    'go_spread': 15.0,       # 第 1 步：確認的那幾筆彼此最多差這麼多 cm
+    'go_vmax': 50.0,         # 第 1 步：比「出發時前方 − 這個 × 秒數」還近的讀數當假的（cm/s，實際約 31）
     'back_stop_front': 265.0,  # 第 2 步：倒退到前方 ≈ 這個
     'confirm_lead': 8.0,     # 倒退要連兩筆確認，晚一筆約 7 cm，提早這麼多煞
     'gap_open': 40.0,        # 找入口：右前、右後都 > wall_dist + 這個（或沒回波）
@@ -447,12 +450,8 @@ class Mission(Node):
         elif d > p.wall_dist + p.far_band:
             self.far_since = far_since or now
             want = -(p.approach_far_deg if now - self.far_since >= p.far_confirm_s else p.approach_deg)
-        elif d > p.wall_dist + p.wall_tol:
-            want = -p.approach_deg
-        elif d < p.wall_dist - p.wall_tol:
-            want = p.approach_deg
         else:
-            want = 0.0
+            want = -clamp(p.wall_kp_deg * (d - p.wall_dist), -p.approach_deg, p.approach_deg)
         self.dbg = {'wall_d': d, 'rel': rel, 'pair': self.pair_angle(), 'want': want}
         if rel is None:
             return p.ang_trim + self.hold_i  # 不知道車頭角度：直走
@@ -602,9 +601,24 @@ class Mission(Node):
         self.seg_heading = wall
 
     def step_go(self):
+        p = self.p
         self.hold_heading = self.heading()
-        yield from self.drive_straight(False, lambda: self.front_reach(self.p.go_stop_front, True,
-                                                                     int(self.p.go_confirm_n)), self.hold_heading)
+        f0, t0 = self.median('front'), time.monotonic()
+        n = int(p.go_confirm_n)
+        if f0 is not None:
+            self.get_logger().info(f'  出發時前方 {f0:.1f} cm')
+
+        def until():
+            if not self.front_reach(p.go_stop_front, True, n):
+                return None
+            last = self.distinct('front', 0.12 * n + 0.3)[-n:]
+            if max(last) - min(last) > p.go_spread:
+                return None  # 幾筆差太多 = 跳值
+            if f0 is not None and min(last) < f0 - p.go_vmax * (time.monotonic() - t0):
+                return None  # 不可能走那麼快 = 假讀數
+            return f'前方 {last[-1]:.1f} cm < {p.go_stop_front:.1f}（連 {n} 筆，差 ≤ {p.go_spread:.0f}）'
+
+        yield from self.drive_straight(False, until, self.hold_heading)
 
     def step_back(self):
         p = self.p
