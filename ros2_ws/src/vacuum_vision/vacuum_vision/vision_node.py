@@ -101,6 +101,7 @@ class Vision(Node):
         self.fan_off = P('fan_off', True).value             # false = 只辨識不關風扇
         self.restore_fan = P('restore_fan', True).value     # 紅圈離開後把風扇開回來（只在是本節點關掉的時候）
         self.save_snap = P('save_snapshots', True).value
+        self.max_fps = P('max_fps', 10.0).value             # 每秒最多處理幾幀（串流 30 幀全做會吃滿 CPU，拖慢 bridge）
         self.p = Params()
         self.p.s_min = P('s_min', self.p.s_min).value
         self.p.v_min = P('v_min', self.p.v_min).value
@@ -120,6 +121,7 @@ class Vision(Node):
         self.last_near = 0.0
         self.last_info = 0.0
         self.last_latest = 0.0
+        self.last_proc = 0.0
 
         if self.save_snap:
             os.makedirs(LOG_DIR, exist_ok=True)
@@ -172,6 +174,10 @@ class Vision(Node):
                     self.publish('nostream', None, False, None, 0.0)
                 time.sleep(0.01)
                 continue
+            if self.max_fps > 0 and now - self.last_proc < 1.0 / self.max_fps:
+                time.sleep(0.01)
+                continue
+            self.last_proc = now
             seen = seq
             res, st, d, le, xn = self.measure(frame)
             self.update_trigger(st == 'near', now, frame, res, d, le)

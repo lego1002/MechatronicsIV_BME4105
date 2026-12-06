@@ -44,5 +44,7 @@ fi
 if docker ps -q -f name=^vacuum-ros2$ | grep -q .; then
   echo "vacuum-ros2 已經在跑了（要重開請先 docker stop vacuum-ros2）"; exit 1
 fi
+# 上次留下的自走狀態（例如「stopped 沒有超音波資料」）會讓 menu 在 build 那十幾秒裡誤以為自走節點回應了
+rm -f "$(dirname "$0")/log/mission_state"
 echo "網頁遙控：http://$(tailscale ip -4 2>/dev/null || hostname -I | cut -d' ' -f1):8080（密碼：$TELEOP_PASSWORD，帳號隨意）"
 exec "${RUN[@]}" bash -c "$BUILD && ros2 launch vacuum_bringup teleop.launch.py"

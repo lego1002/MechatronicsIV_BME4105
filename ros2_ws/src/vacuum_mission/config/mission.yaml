@@ -69,6 +69,7 @@ mission:
     settle_s: 0.4
     step_timeout_s: 30.0
     sensor_timeout_s: 0.5
+    sensor_lost_s: 3.0   # 超音波斷掉時停車等恢復的上限（Arduino 看門狗重開約 0.7 秒）
     fan_off_at_end: true
     udp_port: 9911
     state_file: /ws/log/mission_state

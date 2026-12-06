@@ -88,8 +88,9 @@ class Bridge(Node):
                 return
             try:
                 self.ser.write((line + '\n').encode())
-            except (serial.SerialException, OSError):
-                pass  # reader 執行緒會負責重連
+            except (serial.SerialException, OSError) as e:
+                # reader 執行緒會負責重連
+                self.get_logger().warn(f'寫序列埠失敗：{e}', throttle_duration_sec=1.0)
 
     def reader(self):
         while rclpy.ok():
@@ -231,6 +232,12 @@ class Bridge(Node):
         self.write(f'W {int(round(max(0.0, min(400.0, cm)) * 10))}')
 
     def send_cmd(self):
+        # Arduino 300 ms 沒收到 V 就停車、2 s 沒收到任何指令就關風扇：計時器被拖慢時記下來
+        now = time.monotonic()
+        gap = now - getattr(self, 'last_send', now)
+        self.last_send = now
+        if gap > 0.2:
+            self.get_logger().warn(f'送指令的計時器慢了 {gap * 1000:.0f} ms（Pi 太忙？）')
         v, w = self.cmd if time.monotonic() - self.cmd_time < self.cmd_timeout else (0, 0)
         self.write(f'V {v} {w}')
 

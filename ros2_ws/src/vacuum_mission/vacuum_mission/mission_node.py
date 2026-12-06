@@ -116,6 +116,7 @@ DEFAULTS = {
     'settle_s': 0.4,
     'step_timeout_s': 30.0,
     'sensor_timeout_s': 0.5,
+    'sensor_lost_s': 3.0,    # 超音波斷掉（Arduino 看門狗重開約 0.7 秒）時先停車等，超過這麼久才放棄
     'fan_off_at_end': True,
     'udp_port': 9911,
     'state_file': '',
@@ -178,6 +179,7 @@ class Mission(Node):
         self.sock.setblocking(False)
 
         self.gen = None
+        self.pending = None      # 剛開機還沒收到超音波就按開始：(begin 的參數, 期限)，tick 裡等資料到了再開始
         self.trace = None
         self.t_start = 0.0
         self.step = (0, 0, '')
@@ -202,6 +204,8 @@ class Mission(Node):
         self.dbg = {}             # trace 用：wall_d、rel、pair、want
         self.far_since = None
         self.fan = True
+        self.lost_since = None    # 超音波斷掉的時間（停車等恢復中）
+        self.guard_cm = 0
         if not hasattr(self, 'pulse_dps'):
             self.pulse_dps = self.p.turn_pulse_dps  # 補角度脈衝每秒轉幾度（學出來的，整個節點保留）
 
@@ -334,10 +338,13 @@ class Mission(Node):
         if not w:
             return
         if w[0] == 'stop':
+            if self.pending is not None:
+                self.pending = None
+                self.set_state('stopped 手動停止')
             if self.gen is not None:
                 self.finish('stopped 手動停止')
             return
-        if self.gen is not None:
+        if self.gen is not None or self.pending is not None:
             self.get_logger().warn('已經在跑了')
             return
         if w[0] == 'start':
@@ -365,6 +372,7 @@ class Mission(Node):
 
     def arm_guard(self, cm):
         self.guard_hit = None
+        self.guard_cm = cm  # Arduino 重開會忘掉 W，恢復時補送
         self.pub_guard.publish(Float32(data=float(cm)))
 
     def check_timeout(self, t0):
@@ -710,6 +718,13 @@ class Mission(Node):
             return
         self.last = last or n
         missing = [k for k in SENSORS if not self.us[k]]
+        if missing and self.pending is None:
+            # bridge 剛連上 Arduino 時前 0.5 秒左右還沒有 D，先等最多 5 秒，不要直接拒絕
+            self.pending = ((first, last, steps, fan), time.monotonic() + 5.0)
+            self.get_logger().info(f'等超音波資料：{missing}（最多 5 秒）')
+            self.set_state(f'waiting 等超音波資料 {missing}')
+            return
+        self.pending = None
         if missing:
             self.get_logger().warn(f'還沒收到超音波資料：{missing}（bridge 沒連上 Arduino？）')
             self.set_state(f'stopped 沒有超音波資料 {missing}')
@@ -781,14 +796,33 @@ class Mission(Node):
             except (BlockingIOError, OSError):
                 break
             self.command(data.decode(errors='replace'))
+        if self.pending is not None and self.gen is None:
+            args, deadline = self.pending
+            if all(self.us[k] for k in SENSORS) or time.monotonic() > deadline:
+                self.begin(*args)
         if self.gen is None:
             return
         now = time.monotonic()
         stale = [k for k in SENSORS if not self.us[k] or now - self.us[k][-1][0] > self.p.sensor_timeout_s]
-        if stale:
-            return self.finish(f'stopped 超音波沒有資料 {stale}')
         if self.mcu_status == 255:
             return self.finish('stopped Arduino 斷線')
+        if stale:
+            # 12-06 第 12 步 Arduino 看門狗重開（馬達用力時），資料斷 0.7 秒左右又回來：
+            # 先停車等，不要整趟放棄；步驟的 generator 暫停不往下跑
+            if self.lost_since is None:
+                self.lost_since = now
+                self.get_logger().warn(f'  超音波沒有資料 {stale}，停車等恢復（最多 {self.p.sensor_lost_s:.0f}s）')
+            if now - self.lost_since > self.p.sensor_lost_s:
+                return self.finish(f'stopped 超音波沒有資料 {stale}')
+            self.pub_cmd.publish(Twist())
+            self.log_trace(now, 0.0, 0.0)
+            self.write_state()
+            return
+        if self.lost_since is not None:
+            self.get_logger().info(f'  超音波恢復（斷了 {now - self.lost_since:.1f}s），繼續')
+            self.lost_since = None
+            if self.guard_cm > 0 and self.guard_hit is None:
+                self.pub_guard.publish(Float32(data=float(self.guard_cm)))
         try:
             lin, ang = next(self.gen)
         except StopIteration:

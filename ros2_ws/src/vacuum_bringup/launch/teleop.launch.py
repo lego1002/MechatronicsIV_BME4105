@@ -24,7 +24,9 @@ def generate_launch_description():
         Node(package='vacuum_teleop', executable='teleop', output='screen',
              parameters=[{'web_port': web_port}]),
         # 紅圈辨識：讀 MediaMTX 的 RTSP，紅圈讀數 ≤ 45 cm 關風扇（參數見 vacuum_vision/vision_node.py）
-        Node(package='vacuum_vision', executable='vision', name='vision', output='screen'),
+        # nice 10：12-06 它吃滿一顆多 CPU，bridge 的 20 Hz 送指令被拖慢 → Arduino「cmd timeout」、風扇被關
+        Node(package='vacuum_vision', executable='vision', name='vision', output='screen',
+             prefix='nice -n 10'),
         Node(package='vacuum_mission', executable='mission', name='mission', output='screen',
              parameters=[mission_cfg]),
     ])
