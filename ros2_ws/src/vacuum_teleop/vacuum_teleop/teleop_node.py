@@ -277,12 +277,20 @@ def serve(node):
             msgs = [json.dumps({'t': 'tel', **node.state})]
             while node.logs:
                 msgs.append(json.dumps({'t': 'log', 'msg': node.logs.pop(0)}))
-            for ws in list(clients):
-                for msg in msgs:
-                    try:
-                        await ws.send(msg)
-                    except websockets.ConnectionClosed:
-                        break
+            # 每個連線分開送、限時：12-06 有個舊分頁不讀資料（送出佇列卡 99 KB），
+            # 原本依序 await send 就整個卡住，所有網頁都收不到讀數
+            await asyncio.gather(*(send_all(ws, msgs) for ws in list(clients)))
+
+    async def send_all(ws, msgs):
+        try:
+            for msg in msgs:
+                await asyncio.wait_for(ws.send(msg), 0.5)
+        except websockets.ConnectionClosed:
+            pass
+        except asyncio.TimeoutError:
+            node.get_logger().warn(f'網頁連線 {ws.remote_address} 0.5 秒送不出去，斷開')
+            clients.discard(ws)
+            ws.transport.abort()
 
     async def main():
         async with websockets.serve(handler, '0.0.0.0', node.web_port,

@@ -44,8 +44,10 @@ mission:
     go_confirm_n: 3
     go_spread: 15.0   # 第 1 步：確認的那幾筆彼此最多差這麼多（12-06 前方在 290 cm 時跳出 83–118 → 第 1 步只走 40 cm 就停）
     go_vmax: 50.0   # 第 1 步：比「出發時前方 − 這個 × 秒」還近的讀數當假的（實際約 31 cm/s）
-    back_stop_front: 265.0   # 第 2 步：倒退到前方 ≈ 這個（不限時間），在 這個 − brake_lead − confirm_lead 就煞
+    back_stop_front: 255.0   # 第 2 步：倒退到前方 ≈ 這個（不限時間），在 這個 − brake_lead − confirm_lead 就煞（12-06 使用者：265 → 255）
     confirm_lead: 8.0
+    west_find: 50.0   # 第 4 步：右轉完右前、右後都 > 這個（或沒回波）= 入口缺口 → 先照 IMU 直走往南，≤ 這個才開始沿牆（12-06 使用者）
+    west_find_s: 0.3   # 右側 ≤ west_find 要持續這麼久才算看到西牆
     gap_open: 40.0   # 第 12 步：右前、右後都 > wall_dist + 這個（或沒回波）連續 gap_confirm_s → 入口
     gap_confirm_s: 0.6
     gap_arm_s: 1.0   # 要先看到西牆這麼多秒才開始找
@@ -71,6 +73,10 @@ mission:
     sensor_timeout_s: 0.5
     sensor_lost_s: 3.0   # 超音波斷掉時停車等恢復的上限（Arduino 看門狗重開約 0.7 秒）
     fan_off_at_end: true
+    line_on: true        # 第 1、2 步右側兩顆輔助走直線：維持出發時離右牆（南牆）的距離
+    line_kp_deg: 0.4     # 每偏離 1 cm，航向目標偏幾度（12-06 第七次：1.8 m 偏了 5 cm）
+    line_max_deg: 4.0
+    line_band: 20.0      # 離出發距離超過這個 cm 的讀數不用（入口柱子、右後的假讀數）
     red_fan_front: 240.0   # 紅圈（≤ 60 cm，vacuum_vision trigger_cm）關風扇後：轉完下一個 90°，前方 ≤ 這個 cm 才開回來
     red_fan_hits: 3        # 前方連幾筆 ≤ red_fan_front 才算
     udp_port: 9911

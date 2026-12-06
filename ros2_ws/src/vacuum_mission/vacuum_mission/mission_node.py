@@ -5,8 +5,13 @@
     1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front」才停；
        這幾筆彼此要差 ≤ go_spread，而且不能比「出發時前方 − go_vmax × 時間」還近（12-06 被 83–118 cm 假讀數提早停）
     2  倒退（不掉頭）：IMU 保持航向，倒退到前方 ≈ back_stop_front（連兩筆確認），不限時間
+       第 1、2 步右側兩顆輔助走直線（12-06 使用者）：出發時記下離右牆（南牆，約 180 cm）的距離 d0，
+       離開這條線就把 IMU 航向目標偏 line_kp_deg × 偏離（最多 ±line_max_deg）拉回來；倒退方向相反。
+       180 cm 遠兩顆相距 10 cm 算角度不準（差 1 cm = 6°），所以只用距離；離 d0 超過 line_band 的讀數不用
     3  右轉朝南（IMU −90°）
-    4  沿西牆往南   5 左轉   6 沿南牆往東   7 左轉   8 沿東牆往北   9 左轉   10 沿北牆往西   11 左轉
+    4  沿西牆往南：轉完右前、右後都 > west_find（50 cm）或沒回波 = 旁邊是入口缺口（12-06 使用者），
+       先照 IMU（右轉的目標航向）直走往南，右側連續 west_find_s 都 ≤ west_find 才算看到西牆，接著沿牆（中間不停車）
+       5 左轉   6 沿南牆往東   7 左轉   8 沿東牆往北   9 左轉   10 沿北牆往西   11 左轉
     12 沿西牆往南，右前、右後都看不到牆（入口缺口）就停
     13 右轉朝西（IMU −90°）
     14 出場：IMU 保持航向走 exit_s 秒
@@ -91,8 +96,10 @@ DEFAULTS = {
     'go_confirm_n': 3,
     'go_spread': 15.0,       # 第 1 步：確認的那幾筆彼此最多差這麼多 cm
     'go_vmax': 50.0,         # 第 1 步：比「出發時前方 − 這個 × 秒數」還近的讀數當假的（cm/s，實際約 31）
-    'back_stop_front': 265.0,  # 第 2 步：倒退到前方 ≈ 這個
+    'back_stop_front': 255.0,  # 第 2 步：倒退到前方 ≈ 這個（12-06 使用者：265 → 255）
     'confirm_lead': 8.0,     # 倒退要連兩筆確認，晚一筆約 7 cm，提早這麼多煞
+    'west_find': 50.0,       # 第 4 步：右側 > 這個 = 入口缺口，先照 IMU 直走，≤ 這個才開始沿牆（12-06 使用者）
+    'west_find_s': 0.3,      # 右側 ≤ west_find 要持續這麼久才算看到牆
     'gap_open': 40.0,        # 找入口：右前、右後都 > wall_dist + 這個（或沒回波）
     'gap_confirm_s': 0.6,
     'gap_arm_s': 1.0,        # 要先看到西牆這麼多秒才開始找缺口
@@ -118,6 +125,10 @@ DEFAULTS = {
     'sensor_timeout_s': 0.5,
     'sensor_lost_s': 3.0,    # 超音波斷掉（Arduino 看門狗重開約 0.7 秒）時先停車等，超過這麼久才放棄
     'fan_off_at_end': True,
+    'line_on': True,         # 第 1、2 步用右側兩顆輔助走直線
+    'line_kp_deg': 0.4,      # 離出發時的右牆距離每差 1 cm，航向目標偏幾度
+    'line_max_deg': 4.0,
+    'line_band': 20.0,       # 離 d0 超過這個 cm 的讀數不用（入口柱子、假讀數）
     'red_fan_front': 240.0,  # 紅圈關風扇後：轉完下一個 90° 再直走到前方 ≤ 這個 cm 才開回來（12-06 使用者）
     'red_fan_hits': 3,       # 前方連幾筆 ≤ red_fan_front 才算（避開單筆假讀數）
     'udp_port': 9911,
@@ -213,6 +224,8 @@ class Mission(Node):
         self.fan_hits = 0
         self.last_fan_fix = 0.0
         self.guard_cm = 0
+        self.line_d0 = None       # 第 1、2 步：出發時離右牆的距離
+        self.line_last = None
         if not hasattr(self, 'pulse_dps'):
             self.pulse_dps = self.p.turn_pulse_dps  # 補角度脈衝每秒轉幾度（學出來的，整個節點保留）
 
@@ -372,6 +385,35 @@ class Mission(Node):
         m = wrap(h - pa)
         self.wall_ref = wrap(self.wall_ref + wrap(m - self.wall_ref) * min(1.0, dt / self.p.wall_ref_tau))
 
+    def line_dist(self):
+        """第 1、2 步離右牆的距離：兩顆在 d0 ± line_band 內才用，兩顆差 ≤ 5 cm 取平均，否則取跟上一筆接近的。"""
+        p = self.p
+        vals = []
+        for n in ('right', 'rear'):
+            v = self.median(n)
+            if v is None:
+                continue
+            if n == 'rear':
+                v -= p.rear_offset
+            if abs(v - self.line_d0) <= p.line_band:
+                vals.append(v)
+        if not vals:
+            return None
+        if len(vals) == 2 and abs(vals[0] - vals[1]) <= 5.0:
+            d = (vals[0] + vals[1]) / 2.0
+        else:
+            ref = self.line_last if self.line_last is not None else self.line_d0
+            d = min(vals, key=lambda v: abs(v - ref))
+        self.line_last = d
+        return d
+
+    def line_init(self):
+        """右前最近 3 筆不同讀數彼此差 ≤ 3 cm 就當 d0（出發時右後會先看到入口的柱子，不用它）。"""
+        seq = [v for v in self.distinct('right', 0.7) if v is not None][-3:]
+        if len(seq) == 3 and max(seq) - min(seq) <= 3.0 and seq[1] >= self.p.min_valid:
+            self.line_d0 = sorted(seq)[1]
+            self.get_logger().info(f'  右側輔助直線：離右牆 {self.line_d0:.1f} cm')
+
     def head_ctrl(self, err, dt, trim):
         """角度差 err（度，+ = 要往左）→ ang。積分只在差不多對準時累積。"""
         p = self.p
@@ -525,8 +567,9 @@ class Mission(Node):
             return p.ang_trim + self.hold_i  # 不知道車頭角度：直走
         return self.head_ctrl(want - rel, dt, p.ang_trim)
 
-    def drive_straight(self, back, until, hold):
-        """直線（IMU 保持 hold 航向）。until() 回傳字串就停。"""
+    def drive_straight(self, back, until, hold, line=False, stop=True):
+        """直線（IMU 保持 hold 航向）。until() 回傳字串就停。line = 用右側兩顆維持離右牆的距離（第 1、2 步）。
+        stop=False：停下的條件成立就直接交給下一段（不煞車、不停穩）。"""
         p = self.p
         lin = -p.back_speed if back else p.lin_max
         trim = p.back_trim if back else p.ang_trim
@@ -546,14 +589,28 @@ class Mission(Node):
                 ang = trim + self.hold_i
                 self.dbg = {}
             else:
-                e = wrap(hold - h)
+                target, d, corr = hold, None, 0.0
+                if line and p.line_on:
+                    if self.line_d0 is None:
+                        self.line_init()
+                    if self.line_d0 is not None:
+                        d = self.line_dist()
+                        if d is not None:
+                            # 離牆變遠（d > d0）：前進要往右（航向 −）、倒退要車頭往左（航向 +）
+                            corr = clamp(p.line_kp_deg * (d - self.line_d0), -p.line_max_deg, p.line_max_deg)
+                            if not back:
+                                corr = -corr
+                            target = hold + corr
+                e = wrap(target - h)
                 errs.append(e)
                 ang = self.head_ctrl(e, dt, trim)
-                self.dbg = {'rel': -e}
+                self.dbg = {'rel': -e, 'wall_d': d, 'want': corr if d is not None else None}
             yield lin, ang
-        self.brake()
         self.get_logger().info(f'  {self.stop_note}；{time.monotonic() - t0:.1f}s' +
                                (f'，航向差最大 {max(errs, key=abs):+.1f}°，積分 {self.hold_i:+.3f}' if errs else ''))
+        if not stop:
+            return
+        self.brake()
         yield from self.pause(p.settle_s)
         f = self.cur('front')
         if f is not None:
@@ -668,6 +725,45 @@ class Mission(Node):
             yield from self.pause(p.settle_s)
         self.seg_heading = wall
 
+    def right_near(self):
+        """右前或右後（中位數）在 min_valid～west_find 之間 → 那個讀數，不然 None。"""
+        p = self.p
+        r, q = self.median('right'), self.median('rear')
+        if q is not None:
+            q -= p.rear_offset
+        near = [v for v in (r, q) if v is not None and p.min_valid <= v <= p.west_find]
+        return min(near) if near else None
+
+    def step_west_wall(self):
+        """第 4 步：右轉完旁邊是入口缺口（右側都 > west_find）→ 先照 IMU 直走往南，看到西牆才沿牆。"""
+        p = self.p
+        hold = self.seg_heading if (self.seg_heading is not None and self.imu_ok()) else self.heading()
+        if self.right_near() is None and hold is not None:
+            r, q = self.median('right'), self.median('rear')
+            fmt = lambda v: '沒回波' if v is None else f'{v:.0f}'
+            self.get_logger().info(f'  右側 > {p.west_find:.0f} cm（右前 {fmt(r)}、右後 {fmt(q)}）= 缺口，'
+                                   f'先照 IMU 直走往南找西牆')
+            st = {'since': None}
+            brake_at = p.front_stop + p.brake_lead
+
+            def until():
+                now = time.monotonic()
+                d = self.right_near()
+                if d is None:
+                    st['since'] = None
+                else:
+                    st['since'] = st['since'] or now
+                    if now - st['since'] >= p.west_find_s:
+                        return f'右側 {d:.1f} cm ≤ {p.west_find:.0f}：看到西牆，開始沿牆'
+                if self.guard_hit is not None or self.front_hit(brake_at) is not None:
+                    return '前方到停車距離了（還沒看到西牆）'
+                return None
+
+            # drive_straight 開頭會 arm_guard(0)，所以前方停車靠 until 裡的 front_hit；之後 drive_wall 會重新設 W
+            yield from self.drive_straight(False, until, hold, stop=False)
+            self.seg_heading = hold  # 沿牆的牆方向 = 右轉的目標航向
+        yield from self.drive_wall(p.front_stop)
+
     def step_go(self):
         p = self.p
         self.hold_heading = self.heading()
@@ -686,7 +782,9 @@ class Mission(Node):
                 return None  # 不可能走那麼快 = 假讀數
             return f'前方 {last[-1]:.1f} cm < {p.go_stop_front:.1f}（連 {n} 筆，差 ≤ {p.go_spread:.0f}）'
 
-        yield from self.drive_straight(False, until, self.hold_heading)
+        yield from self.drive_straight(False, until, self.hold_heading, line=True)
+        if self.line_d0 is not None and self.line_last is not None:
+            self.get_logger().info(f'  離右牆 {self.line_last:.1f} cm（出發 {self.line_d0:.1f}）')
 
     def step_back(self):
         p = self.p
@@ -694,7 +792,9 @@ class Mission(Node):
         self.hold_heading = hold
         th = p.back_stop_front - p.brake_lead - p.confirm_lead
         self.get_logger().info(f'  倒退到前方 {p.back_stop_front:.0f} cm（{th:.0f} 就煞車）')
-        yield from self.drive_straight(True, lambda: self.front_reach(th, False, 2), hold)
+        yield from self.drive_straight(True, lambda: self.front_reach(th, False, 2), hold, line=True)
+        if self.line_d0 is not None and self.line_last is not None:
+            self.get_logger().info(f'  離右牆 {self.line_last:.1f} cm（出發 {self.line_d0:.1f}）')
 
     def step_exit(self):
         p = self.p
@@ -734,7 +834,7 @@ class Mission(Node):
             ('朝東吸中間', self.step_go),
             ('倒退', self.step_back),
             ('右轉朝南', lambda: self.turn(-90.0, base=self.hold_heading)),
-            ('沿西牆往南', wall),
+            ('沿西牆往南', self.step_west_wall),
             ('左轉朝東（第 1 次）', self.left_turn),
             ('沿南牆往東', wall),
             ('左轉朝北（第 2 次）', self.left_turn),
