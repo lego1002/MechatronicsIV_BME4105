@@ -1,4 +1,4 @@
-"""序列埠橋接 + IMU（Pi I2C）+ 網頁遙控 + 自走任務（任務啟動後待命，menu.sh 按 3 或 /mission/cmd 才會開始跑）。
+"""序列埠橋接 + IMU（Pi I2C）+ 網頁遙控 + 紅圈辨識（讀串流 RTSP，串流沒開就一直重試）+ 自走任務（任務啟動後待命，menu.sh 按 3 或 /mission/cmd 才會開始跑）。
 ros2 launch vacuum_bringup teleop.launch.py port:=/dev/ttyACM0 web_port:=8080
 """
 import os
@@ -23,6 +23,8 @@ def generate_launch_description():
         Node(package='vacuum_bridge', executable='imu', name='imu', output='screen'),
         Node(package='vacuum_teleop', executable='teleop', output='screen',
              parameters=[{'web_port': web_port}]),
+        # 紅圈辨識：讀 MediaMTX 的 RTSP，紅圈讀數 ≤ 45 cm 關風扇（參數見 vacuum_vision/vision_node.py）
+        Node(package='vacuum_vision', executable='vision', name='vision', output='screen'),
         Node(package='vacuum_mission', executable='mission', name='mission', output='screen',
              parameters=[mission_cfg]),
     ])

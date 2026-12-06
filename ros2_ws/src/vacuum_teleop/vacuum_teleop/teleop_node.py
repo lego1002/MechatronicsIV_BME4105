@@ -73,7 +73,7 @@ class Teleop(Node):
         self.state = {'yaw': 0.0, 'rate': 0.0, 'st': 255, 'rtt': None, 'vac': False, 'acc': None,
                       'cam': None, 'camt': self.cam_target, 'camp': self.presets, 'camm': self.cam_mode,
                       'guide': self.guide, 'us': {'front': None, 'right': None, 'rear': None},
-                      'mis': None}
+                      'mis': None, 'red': None}
         self.us_time = {k: 0.0 for k in self.state['us']}
         self.logs = []
         self.cmd = (0.0, 0.0)
@@ -95,6 +95,7 @@ class Teleop(Node):
         self.create_subscription(Bool, 'vacuum/state', lambda m: self.state.update(vac=m.data), latched)
         self.create_subscription(UInt16, 'motor/accel_state', lambda m: self.state.update(acc=m.data), latched)
         self.create_subscription(String, 'mission/state', lambda m: self.state.update(mis=m.data), latched)
+        self.create_subscription(String, 'vision/red', self.on_red, 10)
         self.pub_mission = self.create_publisher(String, 'mission/cmd', 10)
         self.pub_accel = self.create_publisher(UInt16, 'motor/accel_ms', 10)
         self.create_subscription(Int16, 'camera/tilt', lambda m: self.state.update(cam=m.data), latched)
@@ -117,6 +118,13 @@ class Teleop(Node):
         # 網頁收到的是 cm；-1 = 沒回波（太遠、沒接），None = 沒有資料
         self.state['us'][name] = -1 if math.isinf(m.range) or math.isnan(m.range) else round(m.range * 100, 1)
         self.us_time[name] = time.monotonic()
+
+    def on_red(self, m):
+        # vacuum_vision 的 JSON（st/d/le/x/fps/off），原樣轉給網頁
+        try:
+            self.state['red'] = json.loads(m.data)
+        except ValueError:
+            pass
 
     def mission_running(self):
         return (self.state['mis'] or '').startswith('running')

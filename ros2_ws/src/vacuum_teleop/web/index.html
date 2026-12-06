@@ -80,6 +80,7 @@
   <div>網頁↔Pi：<span id="rttWeb">--</span> ms</div>
   <div>Pi↔Nano：<span id="rttMcu">--</span> ms</div>
   <div id="cmdTxt">指令：0 / 0</div>
+  <div id="redTxt" title="紅圈辨識（vacuum_vision）：車頭到紅圈的估計距離，≤ 表示紅圈超出畫面、只算得出上限；夠近 3/5 幀就關風扇">紅圈：--</div>
   <div id="misTxt" title="自走任務狀態（menu.sh 按 3 開始/停止；網頁推搖桿或按停止也會停）">自走：--</div>
   <div id="sonar" title="超音波距離（cm）：前、右前、右後（12-05 起左側那顆搬到右後）。— = 沒回波（太遠或沒接），-- = 沒有資料">
     <span></span><b id="usFront">--</b><span></span>
@@ -193,12 +194,23 @@ function showTelemetry(m) {
   showCam(m);
   showSonar(m.us);
   $('misTxt').textContent = '自走：' + (m.mis || '--');
+  showRed(m.red);
   tel = m;
   if (!guideEditing) fillGuideCfg(m.guide);
   drawGuide();
   drawTape();
 }
 // 超音波：cm；-1 = 沒回波，null = 沒資料。越近越紅
+function showRed(r) {
+  const el = $('redTxt');
+  if (!r) { el.textContent = '紅圈：--'; return; }
+  if (r.st === 'nostream') { el.innerHTML = '紅圈：<span style="color:var(--bad)">沒有串流</span>'; return; }
+  if (r.st === 'none') { el.textContent = `紅圈：沒看到（${r.fps} fps）`; return; }
+  const d = r.d == null ? '?' : (r.le ? '≤ ' : '') + Math.round(r.d) + ' cm';
+  const col = r.st === 'near' ? 'var(--bad)' : 'var(--warn)';
+  el.innerHTML = `紅圈：<span style="color:${col}">${d}</span>${r.off ? '（已關風扇）' : ''}`;
+}
+
 function showSonar(us) {
   for (const [k, id] of [['front', 'usFront'], ['right', 'usRight'], ['rear', 'usRear']]) {
     const cm = us ? us[k] : null, el = $(id);

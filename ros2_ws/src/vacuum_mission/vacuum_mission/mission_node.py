@@ -161,6 +161,9 @@ class Mission(Node):
         self.prev_accel = None
         self.create_subscription(UInt16, 'motor/accel_state', self.on_accel_state, latched)
         self.create_subscription(String, 'mission/cmd', lambda m: self.command(m.data), 10)
+        # 紅圈辨識（vacuum_vision）：夠近時它會關風扇，離開 3 秒後它再開回來；這段期間不要補開風扇。路線不受影響
+        self.vision_near = False
+        self.create_subscription(Bool, 'vision/near', lambda m: setattr(self, 'vision_near', m.data), latched)
 
         self.pub_cmd = self.create_publisher(Twist, 'cmd_vel', 10)
         self.pub_vac = self.create_publisher(Bool, 'vacuum/cmd', 10)
@@ -717,7 +720,7 @@ class Mission(Node):
         self.get_logger().info(f'開始（第 {first}～{self.last} 步）')
         self.t_start = time.monotonic()
         self.fan = fan
-        if fan:
+        if fan and not self.vision_near:
             self.pub_vac.publish(Bool(data=True))
         self.last_fan = self.t_start
         self.pub_accel.publish(UInt16(data=int(self.p.accel_ms)))
@@ -801,7 +804,8 @@ class Mission(Node):
         msg.angular.z = float(ang)
         self.pub_cmd.publish(msg)
         self.log_trace(now, lin, ang)
-        if self.fan and now - self.last_fan > 2.0:  # 網頁關掉時 teleop 會關風扇，這裡定期補開
+        # 網頁關掉時 teleop 會關風扇，這裡定期補開；紅圈夠近（辨識關了風扇）時不補開
+        if self.fan and not self.vision_near and now - self.last_fan > 2.0:
             self.pub_vac.publish(Bool(data=True))
             self.last_fan = now
         self.write_state()
