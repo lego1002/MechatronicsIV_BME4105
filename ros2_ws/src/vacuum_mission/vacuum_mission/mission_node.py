@@ -118,6 +118,8 @@ DEFAULTS = {
     'sensor_timeout_s': 0.5,
     'sensor_lost_s': 3.0,    # 超音波斷掉（Arduino 看門狗重開約 0.7 秒）時先停車等，超過這麼久才放棄
     'fan_off_at_end': True,
+    'red_fan_front': 240.0,  # 紅圈關風扇後：轉完下一個 90° 再直走到前方 ≤ 這個 cm 才開回來（12-06 使用者）
+    'red_fan_hits': 3,       # 前方連幾筆 ≤ red_fan_front 才算（避開單筆假讀數）
     'udp_port': 9911,
     'state_file': '',
     'trace_file': '',
@@ -164,7 +166,9 @@ class Mission(Node):
         self.create_subscription(String, 'mission/cmd', lambda m: self.command(m.data), 10)
         # 紅圈辨識（vacuum_vision）：夠近時它會關風扇，離開 3 秒後它再開回來；這段期間不要補開風扇。路線不受影響
         self.vision_near = False
-        self.create_subscription(Bool, 'vision/near', lambda m: setattr(self, 'vision_near', m.data), latched)
+        self.create_subscription(Bool, 'vision/near', self.on_vision_near, latched)
+        self.vac_state = None
+        self.create_subscription(Bool, 'vacuum/state', self.on_vac_state, latched)
 
         self.pub_cmd = self.create_publisher(Twist, 'cmd_vel', 10)
         self.pub_vac = self.create_publisher(Bool, 'vacuum/cmd', 10)
@@ -205,6 +209,9 @@ class Mission(Node):
         self.far_since = None
         self.fan = True
         self.lost_since = None    # 超音波斷掉的時間（停車等恢復中）
+        self.fan_hold = None      # 紅圈關風扇中：'turn' 等轉完 90°、'front' 等前方 ≤ red_fan_front；None = 風扇照常開
+        self.fan_hits = 0
+        self.last_fan_fix = 0.0
         self.guard_cm = 0
         if not hasattr(self, 'pulse_dps'):
             self.pulse_dps = self.p.turn_pulse_dps  # 補角度脈衝每秒轉幾度（學出來的，整個節點保留）
@@ -213,6 +220,46 @@ class Mission(Node):
     def on_range(self, name, m):
         cm = m.range * 100.0 if math.isfinite(m.range) else None
         self.us[name].append((time.monotonic(), cm))
+
+    def on_vision_near(self, m):
+        self.vision_near = m.data
+        # 12-06 使用者：紅圈 ≤ 60 cm 關風扇，直到轉完 90° 之後直走、前方 ≤ 240 cm 才開
+        if m.data and self.gen is not None and self.fan and self.fan_hold is None:
+            self.fan_hold = 'turn'
+            self.fan_hits = 0
+            self.pub_vac.publish(Bool(data=False))
+            self.get_logger().info('  紅圈夠近 → 風扇關，轉完 90° 後前方 ≤ '
+                                   f'{self.p.red_fan_front:.0f} cm 才開')
+
+    def on_vac_state(self, m):
+        self.vac_state = m.data
+        if self.gen is None or not self.fan:
+            return
+        now = time.monotonic()
+        if now - self.last_fan_fix < 0.3:
+            return
+        if self.fan_hold is None and not m.data:
+            # Arduino 自己關掉（例如 12-06 第 4 步的「cmd timeout, vacuum off」）→ 馬上開回來，不等 2 秒
+            self.last_fan_fix = self.last_fan = now
+            self.pub_vac.publish(Bool(data=True))
+            self.get_logger().warn('  風扇被關掉了（不是紅圈）→ 馬上開回來')
+        elif self.fan_hold is not None and m.data:
+            self.last_fan_fix = now
+            self.pub_vac.publish(Bool(data=False))
+
+    def fan_hold_update(self):
+        if self.fan_hold != 'front':
+            return
+        q = self.us['front']
+        cm = q[-1][1] if q else None
+        if cm is None:
+            return
+        self.fan_hits = self.fan_hits + 1 if cm <= self.p.red_fan_front else 0
+        if self.fan_hits >= self.p.red_fan_hits:
+            self.fan_hold = None
+            self.last_fan = time.monotonic()
+            self.pub_vac.publish(Bool(data=True))
+            self.get_logger().info(f'  前方 {cm:.1f} cm ≤ {self.p.red_fan_front:.0f} → 風扇開回來')
 
     def on_yaw(self, m):
         self.yaw = (time.monotonic(), m.data)
@@ -708,6 +755,10 @@ class Mission(Node):
             self.get_logger().info(f'第 {i}/{len(steps)} 步：{name}（{time.monotonic() - self.t_start:.1f}s）')
             self.write_state(force=True)
             yield from make()
+            if '轉' in name and self.fan_hold == 'turn':  # 路線上的 90° 轉彎（不含沿牆中途修正）
+                self.fan_hold = 'front'
+                self.fan_hits = 0
+                self.get_logger().info(f'  轉完了，前方 ≤ {self.p.red_fan_front:.0f} cm 才開風扇')
 
     # ---------- 主迴圈 ----------
     def begin(self, first, last, steps=None, fan=True):
@@ -735,7 +786,10 @@ class Mission(Node):
         self.get_logger().info(f'開始（第 {first}～{self.last} 步）')
         self.t_start = time.monotonic()
         self.fan = fan
-        if fan and not self.vision_near:
+        if fan and self.vision_near:  # 一開始就看到紅圈
+            self.fan_hold = 'turn'
+            self.pub_vac.publish(Bool(data=False))
+        elif fan:
             self.pub_vac.publish(Bool(data=True))
         self.last_fan = self.t_start
         self.pub_accel.publish(UInt16(data=int(self.p.accel_ms)))
@@ -838,8 +892,9 @@ class Mission(Node):
         msg.angular.z = float(ang)
         self.pub_cmd.publish(msg)
         self.log_trace(now, lin, ang)
-        # 網頁關掉時 teleop 會關風扇，這裡定期補開；紅圈夠近（辨識關了風扇）時不補開
-        if self.fan and not self.vision_near and now - self.last_fan > 2.0:
+        # 網頁關掉時 teleop 會關風扇，這裡定期補開；紅圈關風扇中不補開
+        self.fan_hold_update()
+        if self.fan and self.fan_hold is None and now - self.last_fan > 2.0:
             self.pub_vac.publish(Bool(data=True))
             self.last_fan = now
         self.write_state()

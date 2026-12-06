@@ -71,6 +71,8 @@ mission:
     sensor_timeout_s: 0.5
     sensor_lost_s: 3.0   # 超音波斷掉時停車等恢復的上限（Arduino 看門狗重開約 0.7 秒）
     fan_off_at_end: true
+    red_fan_front: 240.0   # 紅圈（≤ 60 cm，vacuum_vision trigger_cm）關風扇後：轉完下一個 90°，前方 ≤ 這個 cm 才開回來
+    red_fan_hits: 3        # 前方連幾筆 ≤ red_fan_front 才算
     udp_port: 9911
     state_file: /ws/log/mission_state
     trace_file: /ws/log/mission_trace.csv   # 結束時另存一份到 /ws/log/traces/

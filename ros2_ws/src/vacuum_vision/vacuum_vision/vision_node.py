@@ -92,7 +92,7 @@ class Vision(Node):
         self.target_cm = P('target_cm', 20.0).value         # 紅圈直徑
         self.hfov_deg = P('hfov_deg', 50.0).value           # C310 640x480 水平視角約 50°（跟網頁吸嘴線的 fov 一樣）
         self.cam_offset_cm = P('cam_offset_cm', 0.0).value  # 相機在車頭後面幾 cm（還沒量）
-        self.trigger_cm = P('trigger_cm', 45.0).value       # 網頁「紅圈」讀數 ≤ 這個距離 → 關風扇（12-06 使用者實測定 45）
+        self.trigger_cm = P('trigger_cm', 60.0).value       # 網頁「紅圈」讀數 ≤ 這個距離 → 關風扇（12-06 使用者：45 → 60）
         self.clip_near_area = P('clip_near_area', 0.72).value
         self.clip_min_area = P('clip_min_area', 0.02).value  # 被切到的區塊至少佔畫面多少才拿來估距離
         self.confirm_window = P('confirm_window', 5).value
@@ -113,6 +113,10 @@ class Vision(Node):
         self.pub_vac = self.create_publisher(Bool, 'vacuum/cmd', 10)
         self.vac_state = None
         self.create_subscription(Bool, 'vacuum/state', lambda m: setattr(self, 'vac_state', m.data), latched)
+        # 自走中風扇何時開回來由自走決定（轉完 90° 後前方 ≤ 240 cm），這裡不要 3 秒後自己開
+        self.mission_running = False
+        self.create_subscription(String, 'mission/state',
+                                 lambda m: setattr(self, 'mission_running', m.data.startswith('running')), latched)
         self.pub_near.publish(Bool(data=False))
 
         self.hist = collections.deque(maxlen=self.confirm_window)
@@ -211,9 +215,11 @@ class Vision(Node):
             self.hist.clear()
             self.pub_near.publish(Bool(data=False))
             msg = f'紅圈離開 {self.release_sec:.0f} 秒'
-            if self.we_turned_off and self.restore_fan:
+            if self.we_turned_off and self.restore_fan and not self.mission_running:
                 self.pub_vac.publish(Bool(data=True))
                 msg += ' → 風扇開回來'
+            elif self.we_turned_off and self.mission_running:
+                msg += '（自走中：轉完 90° 後前方 ≤ 240 cm 才開風扇）'
             self.we_turned_off = False
             self.get_logger().info(msg)
 
