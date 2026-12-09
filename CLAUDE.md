@@ -34,8 +34,8 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   readings jump to ~100 at steep angles, 3–4 cm real readings dropped as fake) → `approach_far_deg` 12, `diag_hold_s`, `close_agree`. Untested.
   **12-09 (user):** wall and front stop 15 cm (briefly 10, then back). Corners first `scrub` (slow back/fwd ×2 → left 90° → fwd/back ×2),
   then later 12-09 **`corner_style` wedge** (`corner_wedge`): back to front 30 → fwd to 20 → right 30° → fwd to 15 → back to 30 → fwd to 20 →
-  left 120° (= wall dir + 90) → fwd/back 15 cm by front-reading delta; all slow (`corner_lin` 0.22, `corner_spin` 0.28), `corner_lead` 2,
-  each leg capped `corner_move_max_s` 2 s, Arduino guard 12 cm on forward legs. Red-circle corner still plain left 90°. Stubbed sequence check only.
+  left 120° (= wall dir + 90) → fwd/back 15 cm by front-reading delta; `corner_lin` 0.33 (user: 0.22 stalled, 0.5 overshot 6–18 cm, 0.4 ok-ish), `corner_spin` 0.28, stop lead = min(`corner_lead` 5, leg/2),
+  no per-leg time cap (`corner_move_max_s` 0, user removed the 2 s; step_timeout_s 30 still applies), Arduino guard 12 cm on forward legs. Red-circle corner still plain left 90°. Stubbed sequence check only.
 
 ## Conventions
 

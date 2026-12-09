@@ -63,8 +63,8 @@
 
 - **轉角**（第 5/7/9/11 步，`corner_turn`，12-09 使用者，`corner_style: wedge`）：前方 15 cm 停車 → 倒退到前方 30 cm（`corner_back_to`）
   → 前進到 20 cm（`corner_fwd_to`）→ 右轉 30°（`corner_right_deg`）→ 前進到 15 → 倒退到 30 → 前進到 20 → 左轉 120°（= 牆的方向 + 90，朝下一面牆）
-  → 前進、倒退各 15 cm（`corner_wiggle`，用前方讀數的變化量）→ 沿下一面牆。全部慢速（`corner_lin` 0.22、`corner_spin` 0.28），
-  提早 `corner_lead` 2 cm 停；每段最多 `corner_move_max_s` 2 s（斜著對牆超音波可能沒回波），前進時 Arduino 在 12 cm 急煞。
+  → 前進、倒退各 15 cm（`corner_wiggle`，用前方讀數的變化量）→ 沿下一面牆。前後用 `corner_lin` 0.33（12-09：0.22 推不動 → 0.5 滑太多 → 0.4 → 使用者改 0.33）、轉彎慢速 `corner_spin` 0.28，
+  提早 min(`corner_lead` 5 cm, 這段要走的距離 ÷ 2) 停；每段不限時間（`corner_move_max_s` 0，使用者拿掉 2 s），前進時 Arduino 在 12 cm 急煞。
   每段停下都會煞車、停 0.4 s，一個轉角大約多花 10–15 s。前一版 `scrub`（慢速前後嚕 2 次、左轉 90°、再嚕 2 次）還留著。紅圈那個轉角（風扇因紅圈關著，或正看到紅圈）只左轉 90°。
   `corner_style` 其他選項：`sweep`（左 90、進、左 90、進、右 90、退）／`right_first`（12-06 版：右轉 90° 再左轉 180°）／`left`（只左轉 90°）。
 - **紅圈**（`vacuum_vision`）：看到紅圈 ≤ 75 cm（連 3/5 幀）就關風扇；轉完下一個 90° 之後，前方連 3 筆 ≤ 240 cm（`red_fan_front`）才開回來。

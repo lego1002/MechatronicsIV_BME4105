@@ -105,7 +105,7 @@ DEFAULTS = {
     'corner_style': 'wedge',  # 轉角：wedge = 退到 30、進到 20、右轉 30° 再做一次、左轉 120°、前後 15 cm（12-09 使用者）；
                               # scrub = 慢速前後嚕、慢速左轉 90°、再前後嚕（12-09 使用者，前一版）；
                               # sweep = 左 90、進、左 90、進、右 90、退；right_first = 右 90 再左 180；left = 只左 90
-    'corner_lin': 0.22,      # scrub 前後嚕的速度（/cmd_vel 比例，lin_max 0.34 ≈ 31 cm/s）。車子不動就加大
+    'corner_lin': 0.33,      # scrub 前後嚕的速度（/cmd_vel 比例，lin_max 0.34 ≈ 31 cm/s）。車子不動就加大
     'corner_spin': 0.28,     # scrub 左轉 90° 的速度（spin_speed 0.35 是平常快轉）
     'corner_scrub_n': 2,     # 轉彎前、轉彎後各嚕幾次（一次 = 一退一進）
     'corner_scrub_s': 0.6,   # 嚕的每一段走幾秒
@@ -113,8 +113,8 @@ DEFAULTS = {
     'corner_fwd_to': 20.0,   # wedge：再前進到前方這麼多 cm
     'corner_right_deg': 30.0,  # wedge：右轉幾度再做一次（之後左轉 這個 + 90）
     'corner_wiggle': 15.0,   # wedge：左轉完前進、倒退各這麼多 cm（前方讀數的變化量）
-    'corner_lead': 2.0,      # wedge：慢速停下還會滑，提早這麼多 cm 停。停穩後的讀數一直超過目標就調這個
-    'corner_move_max_s': 2.0,  # wedge：每一段最多走幾秒（沒回波、讀數不對時靠這個停）
+    'corner_lead': 5.0,      # wedge：慢速停下還會滑，提早這麼多 cm 停。停穩後的讀數一直超過目標就調這個
+    'corner_move_max_s': 0.0,  # wedge：每一段最多走幾秒（0 = 不限，只剩 step_timeout_s；12-09 使用者拿掉 2 s）
     'corner_fwd_s': 0.5,     # sweep 的兩段前進各走幾秒（約 31 cm/s）
     'corner_back_s': 0.5,    # sweep 最後倒退幾秒（約 22 cm/s）
     'go_confirm_n': 3,
@@ -911,33 +911,39 @@ class Mission(Node):
         hold = self.seg_heading if self.imu_ok() else None
         f0 = self.median('front')
         if f0 is None:
-            self.get_logger().info('  前方沒有讀數：前後 15 cm 改成各走最多 corner_move_max_s 的一半')
+            if p.corner_move_max_s <= 0:
+                self.get_logger().info('  前方沒有讀數，不知道走了幾 cm：前後 15 cm 這段不做')
+                return
+            self.get_logger().info('  前方沒有讀數：前後 15 cm 改成各走 corner_move_max_s 的一半')
         yield from self.corner_to(False, None if f0 is None else f0 - p.corner_wiggle, hold, half=f0 is None)
         yield from self.corner_to(True, f0, hold, half=f0 is None)
 
     def corner_to(self, back, target, hold, half=False):
         """wedge 的一段：慢速前進到前方 ≤ target（倒退到 ≥ target），提早 corner_lead 停；最多 corner_move_max_s 秒。
-        target None = 只照時間。hold = 保持的航向（None = 不保持）。seg_heading 不動。"""
+        target None = 只照時間（corner_move_max_s 要 > 0）。corner_move_max_s 0 = 不限時間（只剩 step_timeout_s）。hold = 保持的航向（None = 不保持）。seg_heading 不動。"""
         p = self.p
         cap = p.corner_move_max_s * (0.5 if half else 1.0)
         t0 = time.monotonic()
-        f = self.cur('front')
+        f = self.median('front')  # 中位數：12-09 左轉完前方在 52 ↔ 148 跳，單筆會誤判「已經到了」
         if target is not None and f is not None and (f >= target if back else f <= target):
             self.get_logger().info(f'  前方 {f:.1f} cm 已經{"≥" if back else "≤"} {target:.0f}，這段不走')
             return
+        # 提早停的距離最多是「要走的距離」的一半：短的一段還沒加速起來、滑得少；
+        # 12-09 corner_lead 10 時右轉完前方 18 cm，一開始就 ≤ 15 + 10 → 斜向那段完全沒走
+        lead = p.corner_lead if (target is None or f is None) else min(p.corner_lead, 0.5 * abs(f - target))
         self.get_logger().info(f'  {"倒退" if back else "前進"}到前方 {"?" if target is None else f"{target:.0f}"} cm'
-                               f'（現在 {"沒回波" if f is None else f"{f:.1f}"}）')
+                               f'（現在 {"沒回波" if f is None else f"{f:.1f}"}，提早 {lead:.1f}）')
 
         def until():
-            if time.monotonic() - t0 >= cap:
+            if cap > 0 and time.monotonic() - t0 >= cap:
                 return f'{cap:.1f}s 到了還沒到目標'
             if not back and self.guard_hit is not None:
                 return 'Arduino 前方急煞'
             if target is None:
                 return None
             if back:
-                return self.front_reach(target - p.corner_lead, False, 2)
-            hit = self.front_hit(target + p.corner_lead)
+                return self.front_reach(target - lead, False, 2)
+            hit = self.front_hit(target + lead)
             return None if hit is None else f'前方 {hit:.1f} cm'
         if not back:
             self.arm_guard(max(0.0, min(p.front_stop, target if target is not None else p.front_stop) - 3.0))

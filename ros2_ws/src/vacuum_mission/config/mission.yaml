@@ -50,9 +50,11 @@ mission:
     corner_fwd_to: 20.0   # wedge：再前進到前方這麼多 cm
     corner_right_deg: 30.0  # wedge：右轉幾度再做一次（之後左轉 這個 + 90）
     corner_wiggle: 15.0   # wedge：左轉完前進、倒退各這麼多 cm（用前方讀數的變化量）
-    corner_lead: 2.0      # wedge：慢速停下還會滑，提早這麼多 cm 停。log「停穩後前方」一直超過目標就調這個
-    corner_move_max_s: 2.0  # wedge：每段最多走幾秒（斜著對牆超音波可能沒回波，靠這個停；0.22 約 20 cm/s 未實測）
-    corner_lin: 0.22      # 轉角前後移動的速度（wedge、scrub 共用）（lin_max 0.34 ≈ 31 cm/s）。車子不動就加大
+    corner_lead: 5.0      # wedge：停下還會滑，提早這麼多 cm 停。0.22 時 2；12-09 晚上 0.5 + 5 → 停穩比觸發點多滑 6–18 cm（前進到 20 停在 6.5）；
+                          # 0.4 + 10 → 停在目標 −4 ～ +10；0.33 跟沿牆 0.34 差不多，用 brake_lead 一樣的 5。log「停穩後前方」看著調。
+                          # 實際用 min(這個, 要走的距離 ÷ 2)（短的一段滑得少；12-09 lead 10 時斜向 18 → 15 那段沒走）
+    corner_move_max_s: 0.0  # wedge：每段最多走幾秒，0 = 不限（12-09 使用者拿掉 2 s；只剩 step_timeout_s 30 s 和前進時 Arduino 12 cm 急煞）
+    corner_lin: 0.40      # 轉角前後移動的速度（wedge、scrub 共用）。12-09 21:44：0.22 常常走一下就卡住不動；使用者 → 0.5 → 0.4 → 0.33（lin_max 0.34 ≈ 31 cm/s）。車子不動就加大
     corner_spin: 0.28     # 轉角慢速轉彎的速度（平常快轉 spin_speed 0.35）
     corner_scrub_n: 2     # 轉彎前、轉彎後各嚕幾次（一次 = 一退一進）
     corner_scrub_s: 0.6   # 嚕的每一段走幾秒
