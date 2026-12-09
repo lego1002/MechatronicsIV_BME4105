@@ -92,7 +92,7 @@ class Vision(Node):
         self.target_cm = P('target_cm', 20.0).value         # 紅圈直徑
         self.hfov_deg = P('hfov_deg', 50.0).value           # C310 640x480 水平視角約 50°（跟網頁吸嘴線的 fov 一樣）
         self.cam_offset_cm = P('cam_offset_cm', 0.0).value  # 相機在車頭後面幾 cm（還沒量）
-        self.trigger_cm = P('trigger_cm', 60.0).value       # 網頁「紅圈」讀數 ≤ 這個距離 → 關風扇（12-06 使用者：45 → 60）
+        self.trigger_cm = P('trigger_cm', 75.0).value       # 網頁「紅圈」讀數 ≤ 這個距離 → 關風扇（12-06 使用者：45 → 60 → 75）
         self.clip_near_area = P('clip_near_area', 0.72).value
         self.clip_min_area = P('clip_min_area', 0.02).value  # 被切到的區塊至少佔畫面多少才拿來估距離
         self.confirm_window = P('confirm_window', 5).value

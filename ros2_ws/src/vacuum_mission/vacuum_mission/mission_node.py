@@ -2,8 +2,9 @@
 
 12-05 下午那版（Chatlog.txt）沒存到，這是照 Chatlog 的最後狀態和使用者 12-05 晚上的要求重新寫的：
   路線 14 步（docs/architecture.md §3）
-    1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front」才停；
+    1  朝東吸中間：IMU 保持航向直走，前方「連續 go_confirm_n 筆不同讀數都 < go_stop_front（150 cm）」才停；
        這幾筆彼此要差 ≤ go_spread，而且不能比「出發時前方 − go_vmax × 時間」還近（12-06 被 83–118 cm 假讀數提早停）
+       停下後原地左轉 go_spin_deg（預設 0 = 不轉；>0 分段每次最多 180°，目標從出發航向算）
     2  倒退（不掉頭）：IMU 保持航向，倒退到前方 ≈ back_stop_front（連兩筆確認），不限時間
        第 1、2 步右側兩顆輔助走直線（12-06 使用者）：出發時記下離右牆（南牆，約 180 cm）的距離 d0，
        離開這條線就把 IMU 航向目標偏 line_kp_deg × 偏離（最多 ±line_max_deg）拉回來；倒退方向相反。
@@ -11,7 +12,14 @@
     3  右轉朝南（IMU −90°）
     4  沿西牆往南：轉完右前、右後都 > west_find（50 cm）或沒回波 = 旁邊是入口缺口（12-06 使用者），
        先照 IMU（右轉的目標航向）直走往南，右側連續 west_find_s 都 ≤ west_find 才算看到西牆，接著沿牆（中間不停車）
-       5 左轉   6 沿南牆往東   7 左轉   8 沿東牆往北   9 左轉   10 沿北牆往西   11 左轉
+       5 轉角   6 沿南牆往東   7 轉角   8 沿東牆往北   9 轉角   10 沿北牆往西   11 轉角
+       轉角（12-09 使用者，corner_style 'wedge'）：前方 15 cm 停車 → 倒退到前方 corner_back_to（30）→ 前進到 corner_fwd_to（20）
+       → 右轉 corner_right_deg（30°）→ 前進到 front_stop（15）→ 倒退到 30 → 前進到 20 → 左轉 30 + 90 = 120°（朝下一面牆）
+       → 前進、倒退各 corner_wiggle（15 cm，用前方讀數的變化量）一次 → 沿下一面牆。全部用慢速（corner_lin、corner_spin），
+       每段最多 corner_move_max_s 秒（斜著對牆超音波可能沒回波，靠這個停）。
+       'scrub' = 慢速倒退、前進 corner_scrub_n 次 → 慢速左轉 90° → 再前進、倒退 corner_scrub_n 次。
+       'sweep' = 左 90、進、左 90、進、右 90、退；'right_first' = 右 90 再左 180；'left' = 只左轉 90°。
+       紅圈關著風扇（或正看到紅圈）的那個轉角只左轉 90°
     12 沿西牆往南，右前、右後都看不到牆（入口缺口）就停
     13 右轉朝西（IMU −90°）
     14 出場：IMU 保持航向走 exit_s 秒
@@ -65,8 +73,8 @@ DEFAULTS = {
     'min_valid': 6.0,        # 右側讀數小於這個當作假讀數（12-05 右前壞掉時讀 2–6 cm）
     'filter_s': 0.3,         # 讀數取最近這幾秒的中位數（每顆約 90ms 一筆）
     # 沿牆
-    'wall_dist': 15.0,       # 右側保持這個 cm（12-05 使用者）
-    'front_stop': 15.0,      # 前方到這個 cm 停車左轉（12-05 晚上使用者：15）
+    'wall_dist': 15.0,       # 右側保持這個 cm（12-09 使用者：15 → 10 → 15）
+    'front_stop': 15.0,      # 前方到這個 cm 停車左轉（12-09 使用者：15 → 10 → 15）
     'brake_lead': 5.0,       # 停車距離多抓這麼多（煞車後還會滑，12-05 實測 3.5–7.5 cm）
     'wall_kp_deg': 1.5,      # 離牆差 1 cm → 車頭朝牆／朝外幾度（連續，取代 12-06 前的 ±wall_tol 三段式）
     'approach_deg': 8.0,
@@ -92,7 +100,23 @@ DEFAULTS = {
     'lin_max': 0.34,         # 12-05 實測：直走約 31 cm/s、沿牆 19–24 cm/s
     'back_speed': 0.34,      # 倒退約 22 cm/s
     # 路線
-    'go_stop_front': 135.0,  # 第 1 步：前方連續 go_confirm_n 筆 < 這個才停
+    'go_stop_front': 150.0,  # 第 1 步：前方連續 go_confirm_n 筆 < 這個才停（12-06 使用者：135 → 160 → 150）
+    'go_spin_deg': 0.0,      # 第 1 步停下後原地左轉幾度（0 = 不轉；12-06 使用者先要 360，後來取消）
+    'corner_style': 'wedge',  # 轉角：wedge = 退到 30、進到 20、右轉 30° 再做一次、左轉 120°、前後 15 cm（12-09 使用者）；
+                              # scrub = 慢速前後嚕、慢速左轉 90°、再前後嚕（12-09 使用者，前一版）；
+                              # sweep = 左 90、進、左 90、進、右 90、退；right_first = 右 90 再左 180；left = 只左 90
+    'corner_lin': 0.22,      # scrub 前後嚕的速度（/cmd_vel 比例，lin_max 0.34 ≈ 31 cm/s）。車子不動就加大
+    'corner_spin': 0.28,     # scrub 左轉 90° 的速度（spin_speed 0.35 是平常快轉）
+    'corner_scrub_n': 2,     # 轉彎前、轉彎後各嚕幾次（一次 = 一退一進）
+    'corner_scrub_s': 0.6,   # 嚕的每一段走幾秒
+    'corner_back_to': 30.0,  # wedge：倒退到前方這麼多 cm
+    'corner_fwd_to': 20.0,   # wedge：再前進到前方這麼多 cm
+    'corner_right_deg': 30.0,  # wedge：右轉幾度再做一次（之後左轉 這個 + 90）
+    'corner_wiggle': 15.0,   # wedge：左轉完前進、倒退各這麼多 cm（前方讀數的變化量）
+    'corner_lead': 2.0,      # wedge：慢速停下還會滑，提早這麼多 cm 停。停穩後的讀數一直超過目標就調這個
+    'corner_move_max_s': 2.0,  # wedge：每一段最多走幾秒（沒回波、讀數不對時靠這個停）
+    'corner_fwd_s': 0.5,     # sweep 的兩段前進各走幾秒（約 31 cm/s）
+    'corner_back_s': 0.5,    # sweep 最後倒退幾秒（約 22 cm/s）
     'go_confirm_n': 3,
     'go_spread': 15.0,       # 第 1 步：確認的那幾筆彼此最多差這麼多 cm
     'go_vmax': 50.0,         # 第 1 步：比「出發時前方 − 這個 × 秒數」還近的讀數當假的（cm/s，實際約 31）
@@ -236,7 +260,7 @@ class Mission(Node):
 
     def on_vision_near(self, m):
         self.vision_near = m.data
-        # 12-06 使用者：紅圈 ≤ 60 cm 關風扇，直到轉完 90° 之後直走、前方 ≤ 240 cm 才開
+        # 12-06 使用者：紅圈 ≤ 75 cm（vacuum_vision trigger_cm）關風扇，直到轉完 90° 之後直走、前方 ≤ 240 cm 才開
         if m.data and self.gen is not None and self.fan and self.fan_hold is None:
             self.fan_hold = 'turn'
             self.fan_hits = 0
@@ -567,13 +591,16 @@ class Mission(Node):
             return p.ang_trim + self.hold_i  # 不知道車頭角度：直走
         return self.head_ctrl(want - rel, dt, p.ang_trim)
 
-    def drive_straight(self, back, until, hold, line=False, stop=True):
+    def drive_straight(self, back, until, hold, line=False, stop=True, speed=None, guard=False):
         """直線（IMU 保持 hold 航向）。until() 回傳字串就停。line = 用右側兩顆維持離右牆的距離（第 1、2 步）。
         stop=False：停下的條件成立就直接交給下一段（不煞車、不停穩）。"""
         p = self.p
         lin = -p.back_speed if back else p.lin_max
+        if speed is not None:
+            lin = -speed if back else speed
         trim = p.back_trim if back else p.ang_trim
-        self.arm_guard(0.0)  # 解除上次急煞後「不准往前」的鎖
+        if not guard:  # guard=True：呼叫的人剛設好 Arduino 前方停車距離，不要解除
+            self.arm_guard(0.0)  # 解除上次急煞後「不准往前」的鎖
         t0 = t_prev = time.monotonic()
         errs = []
         while True:
@@ -624,8 +651,8 @@ class Mission(Node):
             yield 0.0, s * p.spin_speed
         yield from self.pause(p.settle_s)
 
-    def turn(self, deg, base=None, log=True):
-        """原地轉到 base + deg（base 預設 = 現在的航向；+ = 左轉）。"""
+    def turn(self, deg, base=None, log=True, speed=None):
+        """原地轉到 base + deg（base 預設 = 現在的航向；+ = 左轉）。speed = 整段用這個轉速（慢轉）。"""
         p = self.p
         h = self.heading()
         if h is None:
@@ -645,7 +672,8 @@ class Mission(Node):
             return s * ((target - hh - s * 90.0 + 180.0) % 360.0 - 180.0 + s * 90.0)
 
         last_r = abs(todo)
-        for speed, stop_at in ((p.spin_speed, p.turn_slow_deg), (p.spin_slow, p.turn_lead_deg)):
+        fast, slow = (speed, min(speed, p.spin_slow)) if speed is not None else (p.spin_speed, p.spin_slow)
+        for spd, stop_at in ((fast, p.turn_slow_deg), (slow, p.turn_lead_deg)):
             while True:
                 self.check_timeout(t0)
                 r = remain()
@@ -657,7 +685,7 @@ class Mission(Node):
                 # 停下來還會轉「轉速 × turn_lag_s」那麼多，提早停
                 if r <= max(stop_at, abs(self.yaw_rate) * p.turn_lag_s):
                     break
-                yield 0.0, s * speed
+                yield 0.0, s * spd
         yield from self.pause(0.3)
         # 補角度：慢轉的短脈衝，脈衝長度 = 差的角度 ÷ 「每秒脈衝轉幾度」（pulse_dps，每補一次就用實際轉的量更新，
         # 跨轉彎保留）。停下後還會滑多少車車不一樣，直接學比猜停車延遲穩
@@ -785,6 +813,21 @@ class Mission(Node):
         yield from self.drive_straight(False, until, self.hold_heading, line=True)
         if self.line_d0 is not None and self.line_last is not None:
             self.get_logger().info(f'  離右牆 {self.line_last:.1f} cm（出發 {self.line_d0:.1f}）')
+        yield from self.spin_in_place(p.go_spin_deg)
+
+    def spin_in_place(self, deg):
+        """原地左轉 deg 度（每次最多 180°）；IMU 能用時每段目標都從 hold_heading 算，轉完回到原本的航向。"""
+        if deg <= 0:
+            return
+        self.get_logger().info(f'  原地左轉 {deg:.0f}°')
+        done = 0.0
+        while done < deg - 1.0:
+            seg = min(180.0, deg - done)
+            base = self.hold_heading if self.imu_ok() and self.hold_heading is not None else None
+            if base is not None:
+                base = wrap(base + done)
+            yield from self.turn(seg, base=base)
+            done += seg
 
     def step_back(self):
         p = self.p
@@ -811,6 +854,114 @@ class Mission(Node):
     def left_turn(self):
         yield from self.turn(90.0, base=self.wall_ref if self.imu_ok() else None)
 
+    def corner_turn(self):
+        """轉角（結果都 = 左轉 90°）。紅圈那個轉角（風扇因紅圈關著，或正看到紅圈）只左轉 90°。
+        scrub（12-09 使用者）：慢速倒退、前進 corner_scrub_n 次 → 慢速左轉 90° → 慢速前進、倒退 corner_scrub_n 次
+        sweep：左轉 90° → 前進 corner_fwd_s → 左轉 90° → 前進 corner_fwd_s → 右轉 90° → 倒退 corner_back_s"""
+        p = self.p
+        style = p.corner_style
+        if style not in ('wedge', 'scrub', 'sweep', 'right_first', 'left'):
+            self.get_logger().warn(f'  corner_style {style!r} 不認得，當 wedge')
+            style = 'wedge'
+        if style == 'left' or self.fan_hold is not None or self.vision_near:
+            if style != 'left':
+                self.get_logger().info('  紅圈的轉角：只左轉 90°')
+            yield from self.left_turn()
+            return
+        if style == 'right_first':
+            ok = self.imu_ok()
+            yield from self.turn(-90.0, base=self.wall_ref if ok else None)
+            yield from self.turn(180.0, base=self.seg_heading if ok and self.imu_ok() else None)
+            return
+        if style == 'wedge':
+            yield from self.corner_wedge()
+            return
+        if style == 'scrub':
+            n, t, v = int(p.corner_scrub_n), p.corner_scrub_s, p.corner_lin
+            hold = self.wall_ref if self.imu_ok() else None  # 前牆前面：車頭照沿牆的牆方向
+            for _ in range(n):
+                yield from self.corner_move(True, t, v, hold)
+                yield from self.corner_move(False, t, v, hold)
+            yield from self.turn(90.0, base=self.wall_ref if self.imu_ok() else None, speed=p.corner_spin)
+            for _ in range(n):
+                yield from self.corner_move(False, t, v)
+                yield from self.corner_move(True, t, v)
+            return
+        yield from self.left_turn()
+        yield from self.corner_move(False, p.corner_fwd_s)
+        yield from self.turn(90.0, base=self.seg_heading if self.imu_ok() else None)
+        yield from self.corner_move(False, p.corner_fwd_s)
+        yield from self.turn(-90.0, base=self.seg_heading if self.imu_ok() else None)
+        yield from self.corner_move(True, p.corner_back_s)
+
+    def corner_wedge(self):
+        """wedge 轉角（12-09 使用者）。進來時已經在前方 ≈ front_stop 停好。"""
+        p = self.p
+        ok = self.imu_ok()
+        wall = self.wall_ref if ok else None  # 沿牆時牆的方向
+        yield from self.corner_to(True, p.corner_back_to, wall)
+        yield from self.corner_to(False, p.corner_fwd_to, wall)
+        yield from self.turn(-p.corner_right_deg, base=wall, speed=p.corner_spin)
+        diag = self.seg_heading if ok and self.imu_ok() else None
+        yield from self.corner_to(False, p.front_stop, diag)
+        yield from self.corner_to(True, p.corner_back_to, diag)
+        yield from self.corner_to(False, p.corner_fwd_to, diag)
+        # 左轉 30 + 90：目標從右轉的目標算 = 牆的方向 + 90（下一段沿牆的方向）
+        yield from self.turn(p.corner_right_deg + 90.0, base=diag, speed=p.corner_spin)
+        hold = self.seg_heading if self.imu_ok() else None
+        f0 = self.median('front')
+        if f0 is None:
+            self.get_logger().info('  前方沒有讀數：前後 15 cm 改成各走最多 corner_move_max_s 的一半')
+        yield from self.corner_to(False, None if f0 is None else f0 - p.corner_wiggle, hold, half=f0 is None)
+        yield from self.corner_to(True, f0, hold, half=f0 is None)
+
+    def corner_to(self, back, target, hold, half=False):
+        """wedge 的一段：慢速前進到前方 ≤ target（倒退到 ≥ target），提早 corner_lead 停；最多 corner_move_max_s 秒。
+        target None = 只照時間。hold = 保持的航向（None = 不保持）。seg_heading 不動。"""
+        p = self.p
+        cap = p.corner_move_max_s * (0.5 if half else 1.0)
+        t0 = time.monotonic()
+        f = self.cur('front')
+        if target is not None and f is not None and (f >= target if back else f <= target):
+            self.get_logger().info(f'  前方 {f:.1f} cm 已經{"≥" if back else "≤"} {target:.0f}，這段不走')
+            return
+        self.get_logger().info(f'  {"倒退" if back else "前進"}到前方 {"?" if target is None else f"{target:.0f}"} cm'
+                               f'（現在 {"沒回波" if f is None else f"{f:.1f}"}）')
+
+        def until():
+            if time.monotonic() - t0 >= cap:
+                return f'{cap:.1f}s 到了還沒到目標'
+            if not back and self.guard_hit is not None:
+                return 'Arduino 前方急煞'
+            if target is None:
+                return None
+            if back:
+                return self.front_reach(target - p.corner_lead, False, 2)
+            hit = self.front_hit(target + p.corner_lead)
+            return None if hit is None else f'前方 {hit:.1f} cm'
+        if not back:
+            self.arm_guard(max(0.0, min(p.front_stop, target if target is not None else p.front_stop) - 3.0))
+        yield from self.drive_straight(back, until, hold, speed=p.corner_lin, guard=not back)
+
+    def corner_move(self, back, secs, speed=None, hold=None):
+        """轉角裡的直線：照 hold（預設 = 上一個轉彎的目標航向）走 secs 秒；前進時前方到停車距離就提早停。
+        seg_heading 不動（之後沿牆要用）。speed = 慢速（停車距離不再多抓 brake_lead）"""
+        p = self.p
+        if secs <= 0:
+            return
+        if hold is None:
+            hold = self.seg_heading if (self.seg_heading is not None and self.imu_ok()) else self.heading()
+        brake_at = p.front_stop + (0.0 if speed is not None else p.brake_lead)
+        t0 = time.monotonic()
+
+        def until():
+            if time.monotonic() - t0 >= secs:
+                return f'{"倒退" if back else "前進"} {secs:.1f}s'
+            if not back and (self.guard_hit is not None or self.front_hit(brake_at) is not None):
+                return '前方到停車距離，提早停'
+            return None
+        yield from self.drive_straight(back, until, hold, speed=speed)
+
     def calib_rear(self):
         diffs = []
         t0 = time.monotonic()
@@ -835,13 +986,13 @@ class Mission(Node):
             ('倒退', self.step_back),
             ('右轉朝南', lambda: self.turn(-90.0, base=self.hold_heading)),
             ('沿西牆往南', self.step_west_wall),
-            ('左轉朝東（第 1 次）', self.left_turn),
+            ('轉角：慢速前後嚕、左轉 90°、再前後嚕，朝東（第 1 次）', self.corner_turn),
             ('沿南牆往東', wall),
-            ('左轉朝北（第 2 次）', self.left_turn),
+            ('轉角：慢速前後嚕、左轉 90°、再前後嚕，朝北（第 2 次）', self.corner_turn),
             ('沿東牆往北', wall),
-            ('左轉朝西（第 3 次）', self.left_turn),
+            ('轉角：慢速前後嚕、左轉 90°、再前後嚕，朝西（第 3 次）', self.corner_turn),
             ('沿北牆往西', wall),
-            ('左轉朝南（第 4 次）', self.left_turn),
+            ('轉角：慢速前後嚕、左轉 90°、再前後嚕，朝南（第 4 次）', self.corner_turn),
             ('沿西牆往南找入口', self.drive_to_gap),
             ('右轉朝西（對準入口）', lambda: self.turn(-90.0, base=self.seg_heading)),
             ('朝西出場', self.step_exit),

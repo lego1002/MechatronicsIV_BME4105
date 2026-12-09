@@ -28,8 +28,14 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   Offline sim only (scratchpad, lost on reboot). The vacuum-pio image had to be built on this Pi. First live check: right-front jumps 84 ↔ 4–8 cm.
   **2026-12-06 00:12 first full 14-step run** (logged in `docs/v3/測試紀錄.md`): all steps done, turns ±3°, corner stops 12–16 cm. Step 1 stopped after
   40 cm on false front readings (fixed: `go_spread`, `go_vmax`); wall-follow snaked ±12° (3-level want → continuous `wall_kp_deg` 1.5).
+  **12-06 ~20:45 (user):** step 1 stops at front < 150 cm (360° spin added then removed, `go_spin_deg` 0); corners 5/7/9/11 = right 90° then left 180°
+  (`corner_turn`; plain left 90° when the red circle has the fan off); red trigger 75 cm. Untested.
   **00:20 2nd run**: both fixes work (steps 6/8/10 at 92–100% in band). Step 4 hit the west wall (started 48 cm out, far mode 15°, side
   readings jump to ~100 at steep angles, 3–4 cm real readings dropped as fake) → `approach_far_deg` 12, `diag_hold_s`, `close_agree`. Untested.
+  **12-09 (user):** wall and front stop 15 cm (briefly 10, then back). Corners first `scrub` (slow back/fwd ×2 → left 90° → fwd/back ×2),
+  then later 12-09 **`corner_style` wedge** (`corner_wedge`): back to front 30 → fwd to 20 → right 30° → fwd to 15 → back to 30 → fwd to 20 →
+  left 120° (= wall dir + 90) → fwd/back 15 cm by front-reading delta; all slow (`corner_lin` 0.22, `corner_spin` 0.28), `corner_lead` 2,
+  each leg capped `corner_move_max_s` 2 s, Arduino guard 12 cm on forward legs. Red-circle corner still plain left 90°. Stubbed sequence check only.
 
 ## Conventions
 
@@ -152,7 +158,7 @@ If something in `docs/v3/` contradicts the notes below, the newer date wins.
 | `ros2_ws/vacuum_teleop` | ✅ | web page + WebSocket on `:8080` (camera background, yaw tape, joystick, `teleop_twist_keyboard` key layout held to move, Q/Z or +/− W/X E/C speed, K or space = stop, 0 = zero, button/F = vacuum relay, camera tilt panel: presets 1/2/3, R/V ±5°) |
 | `ros2_ws/vacuum_bringup` | ✅ | `teleop.launch.py` |
 | `ros2_ws/vacuum_mission` | 🚧 | autonomous route (ultrasonic only), idle until `start` on `/mission/cmd` or UDP 127.0.0.1:9911; teleop stops it on manual drive/stop and no longer publishes zero `/cmd_vel` while idle |
-| `ros2_ws/vacuum_vision` | 🚧 | red circle (20 cm board): reads RTSP from MediaMTX (never the camera), algorithm copied from root `red_dot_switch.py` into `red_dot.py` (+`bbox`), pinhole distance (`hfov_deg` 50, `cam_offset_cm` unmeasured). Reading ≤ `trigger_cm` 60 (user, 12-06) for 3/5 frames → `/vacuum/cmd false`; outside a mission restored 3 s after it leaves, during a mission the mission keeps it off until after the next 90° turn and front ≤ `red_fan_front` 240 cm (3 readings). Runs at ≤ `max_fps` 10 under `nice`. `/vision/red` JSON shown on the web page; snapshots in `ros2_ws/log/vision/`. Needs `python3-opencv` in vacuum-ros2 (added 12-06). Close up the circle overflows the frame (camera ≈21 cm away at 50° HFOV), then only a distance upper bound or `clip_near_area` decides |
+| `ros2_ws/vacuum_vision` | 🚧 | red circle (20 cm board): reads RTSP from MediaMTX (never the camera), algorithm copied from root `red_dot_switch.py` into `red_dot.py` (+`bbox`), pinhole distance (`hfov_deg` 50, `cam_offset_cm` unmeasured). Reading ≤ `trigger_cm` 75 (user, 12-06 evening; was 60) for 3/5 frames → `/vacuum/cmd false`; outside a mission restored 3 s after it leaves, during a mission the mission keeps it off until after the next 90° turn and front ≤ `red_fan_front` 240 cm (3 readings). Runs at ≤ `max_fps` 10 under `nice`. `/vision/red` JSON shown on the web page; snapshots in `ros2_ws/log/vision/`. Needs `python3-opencv` in vacuum-ros2 (added 12-06). Close up the circle overflows the frame (camera ≈21 cm away at 50° HFOV), then only a distance upper bound or `clip_near_area` decides |
 
 ## Commands
 
