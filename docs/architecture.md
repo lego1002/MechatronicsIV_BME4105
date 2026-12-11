@@ -1,6 +1,6 @@
-# 系統架構設計（草稿）
+# 系統架構設計
 
-> 狀態：討論中。車體和吸塵器的尺寸還沒確定。
+> 狀態：2026-12-11 期末考當天的版本。§2 前半是 12-03 的決定，後來改回用 IMU（見 §2 最後一段）；§4 是最後實際的軟硬體架構。
 
 ## 1. 任務分析（期末自走）
 
@@ -32,6 +32,8 @@
 | 轉 90° / 180° | 轉完要對著的那面牆的超音波 | 原地慢慢轉，那顆的讀數會先變小再變大，最小值 = 剛好垂直於牆，就停 |
 | ~~航向角~~ | ~~MPU6050~~ | 暫時不用（`D` 的 status 會是 2，任務程式忽略它） |
 
+**2026-12-05 之後實際的做法（改回用 IMU）**：只靠超音波轉彎和保持直線太不穩，MPU6050 改接在 Pi 的 I2C 上（`imu_node`），航向角由 IMU 積分；超音波改成前、右前、右後三顆（原本的左側那顆移到右後、在右前後方 10 cm），沿牆時用右前、右後兩顆的差算車頭相對牆的角度（atan(差 / 10 cm)），慢慢修正 IMU 估的「牆的方向」。轉彎用 IMU，不再找超音波最小值。
+
 為什麼不用 VIO：場地特徵太少、C310 是捲簾快門且幀率低、MPU6050 雜訊大，在 Pi 4 上算力也不夠，風險太高。
 
 ## 3. 路線（2026-12-09 版，14 步：牆在右手邊，從上往下看是逆時針）
@@ -50,7 +52,7 @@
 | 2 | 倒退（不掉頭） | 同第 1 步（方向相反） | 前方 ≈ 255 cm（`back_stop_front`）；時間上限固定 4.6 s（`back_max_s`；12-10 使用者 8 → 5 → 4.2，12-11 → 4.6，原本是 (255 − 出發時前方) ÷ 20 cm/s，`back_cm_s` 設 0 關掉）；比「出發時前方 + 35 cm/s × 秒 + 20」還遠的讀數當假的（`back_plaus_cm_s`） |
 | 3 | 右轉 90° 朝南 | IMU | 轉到 ±3° |
 | 4 | 沿西牆往南 | 右側 15 cm；右轉完直接沿牆（12-11 使用者拿掉入口缺口判斷；`west_gap: true` 才恢復「右前右後都 > 60 cm 先照 IMU 直走」） | 前方 20 cm |
-| 5 | 轉角（第 1 次）→ 朝東 | 慢速倒退、前進 2 次 → 慢速左轉 90° → 慢速前進、倒退 2 次（多吸角落） | 做完這些動作 |
+| 5 | 轉角（第 1 次）→ 朝東 | wedge：倒退到 30 → 前進到 23 → 右轉 45° → 倒退到 30 → 前進到 20 → 左轉 135°（詳見下面「轉角」） | 做完這些動作 |
 | 6 | 沿南牆往東 | 右側 15 cm | 前方 20 cm |
 | 7 | 轉角（第 2 次）→ 朝北 | 同第 5 步 | 同第 5 步 |
 | 8 | 沿東牆往北 | 右側 15 cm | 前方 20 cm |
@@ -103,17 +105,17 @@
 - 車頭歪 θ 時右側讀數會變大（d / cos θ），照讀數控制會比實際更靠牆，吸口可能整個跑到紙片區外面，所以沿牆的 PD 要調到車頭幾乎不擺。
 - 吸口只有 3.5 cm，一趟只吸得到紙片區的一條；張數估計見上面「吸到幾張」。
 
-### 程式邏輯（`ros2_ws/src/vacuum_mission`，2026-12-05 晚上重寫，只在離線模擬跑過）
+### 程式邏輯（`ros2_ws/src/vacuum_mission`，2026-12-05 晚上重寫，12-06～12-11 實車調整）
 
-12-05 下午在車上改的版本沒存到（`Chatlog.txt` 是當時的對話），照它的最後狀態加上使用者 12-05 晚上的要求重寫。
+12-05 下午在車上改的版本沒存到（新 Pi 重新 clone），照當時的對話紀錄加上使用者 12-05 晚上的要求重寫，之後每次實車測試的修改見 `docs/v3/測試紀錄.md`。
 感測器：前（右前角、朝前）、右前、右後（右前後方 10 cm）三顆 HC-SR04；MPU6050 接 Pi（`imu_node`）。
 
 - 開始／停止：`./menu.sh` 按 **3**（Enter 全程、數字從那步開始、「N M」只跑 N～M 步、`w` 沿牆測試、`c` 量右後偏差），執行中按**空白鍵**停；
   網頁按停止、K、空白鍵或推搖桿也會停。底層是 `/mission/cmd`（`start`、`start N`、`start N M`、`wall [秒]`、`calib`、`stop`）或 UDP `127.0.0.1:9911`。
   跑完用 `./ros2_ws/check_trace.py`。參數在 `ros2_ws/src/vacuum_mission/config/mission.yaml`（改完重開 ROS2）。
-- **路線（14 步）**：1 入口往東吸中間（IMU 保持航向，前方連 3 筆 < 135 cm、彼此差 ≤ 15 cm、而且不比出發距離 − 50 cm/s × 時間近才停）、2 倒退到前方約 255 cm（不掉頭；時間上限 = 要退的距離 ÷ 20 cm/s，最多 8 s）、3 右轉朝南、
+- **路線（14 步）**：見上面的表格（那裡是最新的參數）。
   4/6/8/10 沿西／南／東／北牆（第 4 步轉完右側都 > 50 cm = 入口缺口：先照 IMU 直走往南，右側 ≤ 50 cm 才開始沿牆）、5/7/9/11 轉角（4 次：慢速倒退前進 2 次、慢速左轉 90°、慢速前進倒退 2 次，多吸角落；紅圈關著風扇的那個轉角只左轉 90°）、12 沿西牆往南直到右前右後都看不到牆（入口缺口）、13 右轉朝西、14 走 `exit_s` 秒出場。
-- **沿牆**：右側 15 cm、前方 15 cm 停車（Arduino 收到 `W` 自己急煞）、IMU 左轉 90°（目標 = 這面牆的方向 + 90°）。
+- **沿牆**：右側 15 cm、前方 20 cm 停車（Arduino 收到 `W` 自己急煞）、IMU 左轉 90°（目標 = 這面牆的方向 + 90°）。
   車頭相對牆的角度 = IMU 航向 − 牆的方向；牆的方向用右前、右後兩顆的讀數差（atan(差 / 10 cm)）慢慢修正（`wall_ref_tau` 2 s），IMU 不能用就直接用兩顆。
   想要的角度 = 1.5° × 離牆差（最多 ±8°；遠 5 cm 以上連 0.6 s：朝牆 12°），12-06 前的「±8° / ±1 cm 內平行」三段式會蛇行；`ang = trim + 積分 + head_kp × 角度差`。右前讀不到就用右後。
 - **斜向右牆**：前超音波在右前角，車頭朝右牆 ≥ 10° 又看到前方 ≤ 40 cm → 往左修；之後 1.5 s 內不准再朝牆（斜打時右側讀數會跳到 90–150）；斜著碰到停車距離 → 原地左轉回平行再繼續（不是轉角）。右前右後都 < 6 cm 而且差 ≤ 3 cm → 當真的貼牆。
@@ -124,42 +126,60 @@
 
 **到現場要調的參數**：`rear_offset`（menu 3 → c）、`brake_lead`（看「停穩後前方」）、`turn_lag_s`（看轉彎的「差」）、`ang_trim`/`head_kp`、`exit_s`、`gap_extra_s`。
 
-## 4. 軟硬體架構
+## 4. 軟硬體架構（2026-12-11 期末實際版本）
 
 ```
-┌──────────────── Arduino Uno（韌體）────────────────┐
-│ MPU6050 @200Hz → 陀螺儀積分算 yaw                  │
-│ HC-SR04 ×2 輪流觸發（避免互相干擾）＋中位數濾波     │
-│ L298N 馬達 PWM＋航向角速度 PID                      │
-│ 安全機制：300ms 沒收到指令就停車                    │
-└──────────────── UART 115200（USB）─────────────────┘
-                          ↕
-┌──────────── Raspberry Pi 4：ROS2 Humble ───────────┐
-│ arduino_bridge  /cmd_vel → 序列埠；序列埠 → 感測器 topic │
-│ localizer       yaw＋超音波 → /pose                 │
-│ mission         任務狀態機（DriveUntil / Turn …）   │
-│ vision          紅色圓形偵測 → /target_found        │
-│ web_teleop      網頁遙控（期中）、緊急停車           │
-│ stream          MediaMTX WebRTC 串流                │
-└────────────────────────────────────────────────────┘
+ 筆電／手機瀏覽器 ── Wi-Fi ──┐  :8080 網頁遙控（WebSocket）、:8889 WebRTC 影像
+                             ▼
+┌──────────── Raspberry Pi 4（Ubuntu 22.04，全部跑在 Docker）────────────┐
+│ stream/    C310 → 硬體 H.264 → MediaMTX（WebRTC :8889、RTSP :8554）    │
+│ vacuum-ros2 容器（ROS2 Humble）：                                       │
+│   bridge   序列埠 ↔ ROS topic（/cmd_vel → V、超音波 → /range/*）       │
+│   imu      MPU6050（Pi I2C /dev/i2c-1）200 Hz 積分 → /imu/yaw          │
+│   teleop   網頁遙控、緊急停止、顯示感測器和任務狀態                    │
+│   vision   從 RTSP 讀畫面找紅圈 → /vision/red、/vacuum/cmd（關風扇）   │
+│   mission  14 步自走狀態機 → /cmd_vel、/motor/front_guard、/vacuum/cmd │
+└────────────────────── USB 序列埠 115200 ───────────────────────────────┘
+                             ▼
+┌──────────── Arduino UNO（firmware/，PlatformIO）───────────────────────┐
+│ L298N 馬達：ENA/ENB D9/D10（硬體 PWM）、IN1–IN4 A0–A3，加減速斜坡      │
+│ HC-SR04 ×3：前 D8/D6、右前 D7/D3、右後 D4/D2（TRIG/ECHO），            │
+│   每 30 ms 輪流觸發、PCINT 量回波、取 3 筆中位數 → D 訊息（cm）         │
+│ 前方急煞 W <mm>：讀數連 2 筆 ≤ 門檻就煞車、擋住前進；X = 短煞 200 ms    │
+│ 風扇 F：D5 MOSFET＋D12 繼電器；鏡頭伺服馬達 C：D11（Timer2 ISR）        │
+│ 安全：300 ms 沒收到 V 就停車、看門狗 500 ms                            │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
-### ROS2 Topic（暫定）
+設計原則：
+- **Arduino 只做即時的事**（PWM、超音波計時、急煞），判斷都在 Pi。急煞放在 Arduino 是因為 Pi → 序列埠 → 馬達有幾十 ms 延遲，
+  在 30 cm/s 下會多滑好幾公分。
+- **攝影機只開一次**：MediaMTX 開攝影機，網頁看 WebRTC，`vision` 讀 RTSP，不會搶裝置。
+- **全部在 Docker 裡**：換 Pi（12-05 發生過）只要 clone 下來重建映像檔。
+- 序列埠協定的完整定義在 [firmware/README.md](../firmware/README.md)。
+
+### ROS2 Topic（實際）
 
 | Topic | 型別 | 發布者 → 訂閱者 |
 |---|---|---|
-| `/cmd_vel` | `geometry_msgs/Twist` | mission、web_teleop → arduino_bridge |
-| `/imu/yaw` | `std_msgs/Float32` | arduino_bridge → localizer |
-| `/range/front`、`/range/right` | `sensor_msgs/Range` | arduino_bridge → localizer、mission |
-| `/pose` | `geometry_msgs/Pose2D` | localizer → mission |
-| `/target_found` | `std_msgs/Bool` | vision → mission |
-| `/vacuum` | `std_msgs/Bool` | mission → arduino_bridge |
+| `/cmd_vel` | `geometry_msgs/Twist` | mission、teleop → bridge（−1..1 換成 ±255 的 `V`，20 Hz） |
+| `/range/front`、`/range/right`、`/range/rear` | `sensor_msgs/Range` | bridge → mission、teleop（前、右前、右後；公尺，沒回波 = +inf） |
+| `/imu/yaw`、`/imu/yaw_rate`、`/imu/status` | `Float32`、`Float32`、`UInt8` | imu → mission、teleop；服務 `/imu/zero` 歸零 |
+| `/motor/front_guard` | `std_msgs/Float32` | mission → bridge（`W`：Arduino 前方急煞距離） |
+| `/motor/brake`、`/motor/guard_stop` | `Empty`、`Float32` | mission → bridge（`X` 短煞）；bridge → mission（Arduino 急煞了、當時讀數） |
+| `/vacuum/cmd`、`/vacuum/state` | `std_msgs/Bool` | mission、vision、teleop → bridge（`F`）；bridge → 全部 |
+| `/vision/red`、`/vision/near` | `String`（JSON）、`Bool` | vision → teleop、mission |
+| `/mission/cmd`、`/mission/state` | `std_msgs/String` | teleop／menu → mission；mission → teleop |
+| `/camera/tilt_cmd`、`/camera/tilt` | `std_msgs/Int16` | teleop → bridge（`C`）；bridge → teleop |
+| `/mcu/status`、`/mcu/log`、`/mcu/rtt_ms` | `UInt8`、`String`、`Float32` | bridge → teleop（連線狀態、韌體 log、來回延遲） |
+| `/motor/accel_ms`、`/motor/accel_state` | `std_msgs/UInt16` | teleop → bridge（`A` 加速斜坡）；bridge → teleop |
 
-### 待解決
+### 開發過程遇到、已經解決的系統問題
 
-- 攝影機同時只能被一個程式開啟，串流和 vision 要共用同一個畫面來源
-- Uno 只有一組硬體序列埠（接 Pi 用），debug 訊息要設計進協定裡
-- 序列埠協定格式（見 [firmware/README.md](../firmware/README.md)）
+- 攝影機斷線、Pi 重開：馬達突波加上電池電量低，把 Pi 的 5 V 拉低（kernel log 有 Undervoltage）→ 軟體救不了，要讓 Pi 有馬達拉不動的 5 V 電源；`health.sh` 記錄每次突然斷電；`cam.sh` 用 `/dev/v4l/by-id` 開攝影機，重新列舉也找得到。
+- 打開序列埠會重置 Arduino：bridge 容忍開機延遲，3 s 沒資料就拉 DTR 重啟。
+- MPU6050 在 Arduino 上一開風扇就失去連線（SCL 和繼電器控制腳短路）→ 12-05 新接線（wiring.pdf）改接 Pi 的 I2C，由 `imu_node` 讀。
+- 超音波假讀數（斜打到牆跳成 90–330 cm、偶爾跳很近）：中位數濾波＋任務程式裡的合理性檢查（連續 N 筆、彼此差距、依速度推算的上下限）。
 
 ## 5. 分工
 
