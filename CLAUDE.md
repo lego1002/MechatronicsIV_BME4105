@@ -28,7 +28,7 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   Offline sim only (scratchpad, lost on reboot). The vacuum-pio image had to be built on this Pi. First live check: right-front jumps 84 ↔ 4–8 cm.
   **2026-12-06 00:12 first full 14-step run** (logged in `docs/v3/測試紀錄.md`): all steps done, turns ±3°, corner stops 12–16 cm. Step 1 stopped after
   40 cm on false front readings (fixed: `go_spread`, `go_vmax`); wall-follow snaked ±12° (3-level want → continuous `wall_kp_deg` 1.5).
-  **12-06 ~20:45 (user):** step 1 stops at front < 150 cm (360° spin added then removed, `go_spin_deg` 0); corners 5/7/9/11 = right 90° then left 180°
+  **12-06 ~20:45 (user):** step 1 stops at front < 150 cm (**12-10 user: 135 cm**) (360° spin added then removed, `go_spin_deg` 0); corners 5/7/9/11 = right 90° then left 180°
   (`corner_turn`; plain left 90° when the red circle has the fan off); red trigger 75 cm. Untested.
   **00:20 2nd run**: both fixes work (steps 6/8/10 at 92–100% in band). Step 4 hit the west wall (started 48 cm out, far mode 15°, side
   readings jump to ~100 at steep angles, 3–4 cm real readings dropped as fake) → `approach_far_deg` 12, `diag_hold_s`, `close_agree`. Untested.
@@ -36,6 +36,23 @@ plus a microcontroller that drives the motors and reads sensors. Details are in 
   then later 12-09 **`corner_style` wedge** (`corner_wedge`): back to front 30 → fwd to 20 → right 30° → fwd to 15 → back to 30 → fwd to 20 →
   left 120° (= wall dir + 90) → fwd/back 15 cm by front-reading delta; `corner_lin` 0.33 (user: 0.22 stalled, 0.5 overshot 6–18 cm, 0.4 ok-ish), `corner_spin` 0.28, stop lead = min(`corner_lead` 5, leg/2),
   no per-leg time cap (`corner_move_max_s` 0, user removed the 2 s; step_timeout_s 30 still applies), Arduino guard 12 cm on forward legs. Red-circle corner still plain left 90°. Stubbed sequence check only.
+  **12-10 (user): `front_stop` 15 → 20 cm** (wall-follow stop; the wedge diagonal leg "fwd to 15" is `front_stop` too, so it is now 20); 19:51 run: step 4 stop 18.9 cm ok, corner overshot 10–12 cm because yaml `corner_lin` is still 0.40 (not 0.33). Then **`corner_fwd_to` 20 → 23** (both "fwd to 20" legs, all wedge corners). Then (user) **every back/forth pair is back first, then forward**:
+  back 30 → fwd 23 → right 30° → back 30 → fwd to **30** (`corner_diag_fwd_to`; the diagonal "fwd to front_stop" leg removed) →
+  left 120° → straight into the next wall-follow step (`corner_wiggle` 0 = no back/fwd after the left turn). Untested.
+  Then step 1 stop `go_stop_front` 150 → **135**. **20:19 run:** step 1 ok (trigger 122.5, settled 115.7); step 2 reversed 10 s out of the
+  entrance (front readings > 200 cm mostly fake-near, never 2 in a row > 242) → user: **step 2 time cap** = (255 − front at start) ÷ `back_cm_s` 20 (was 23; two 12-06 runs needed 6.5–6.7 s),
+  ≤ `back_max_s` 8 (calibrated from the 12-06 runs: ~140 cm in 5.4–7.2 s). **20:29 run:** cap fine, but step 2 stopped at 3.0 s on fake far
+  readings 254/328 (real ~190; backed only ~100 cm) → step 4 never found the west wall. Fix: step 2 ignores front readings > start + `back_plaus_cm_s` 35 × t + 20.
+  User: the nozzle is bigger now, so the fix must be backing further, not driving/steering closer to the wall. Untested.
+  Then (user) gap check after the step-3 right turn: `west_find` 50 → **60 cm** (right side > 60 = entrance gap → IMU straight). Then (user) step 2 time cap fixed at 8 s, then 5, then 4.2, then (12-11) **4.6 s** (`back_max_s`; `back_cm_s` 0 disables the computed cap). Then (user) wedge `corner_right_deg` 30 → **45°** (left turn becomes 135°; shared by all wedge corners 5/7/9/11). User says the nozzle is now ~10 cm behind the front sensor and bigger; asked for a new corner strategy that never hits the wall (proposal given, needs car dimensions). Untested.
+  **12-11 14:43 run** (logged): stopped at step 12; every wall-follow drifted away from the wall (wall_ref ~15–20° off, pair correction
+  blocked by raw /imu/yaw_rate noise > 10°/s and the 45 cm pair limit); fixes proposed, not made. Then (user) **step 4 gap check removed**:
+  `west_gap` false = wall-follow right after the step-3 turn (true restores the `west_find` logic). Untested.
+  **12-11 15:33–15:44 runs (steps 4–5 / 4–14, logged):** step 4 overshoots to 6–8 cm every time (starts 34–50 cm out); corner legs slid 10–14 cm
+  (yaml `corner_lin` was still 0.40); 15:44 after the right 45° the front reading stuck at a fake 30.2 → back leg skipped, fwd leg drove to 7.5 cm.
+  Then (user) step 2 cap `back_max_s` 4.2 → **4.6 s**; yaml **`corner_lin` 0.33**; wedge legs first wait for 2 distinct front readings within
+  `corner_agree` 5 cm (≤ `corner_settle_s` 1 s, else uncertain: fwd leg skipped, back leg still runs), and the post-right-turn back leg always
+  backs ≥ `corner_min_back_s` 0.4 s. Stub-tested in the container only. **15:52 run** (logged): corner slides halved; step 6 stopped after 3 s on a steady 79 → 27 cm front reading (unknown object?). Then (user) diagonal leg after the right 45° `corner_diag_fwd_to` 30 → 15 → **20 cm** (user 12-11; shared by all wedge corners; Arduino guard there = 12 cm). User says the fwd-to-23 leg still physically ends at 15–16 cm (reading said 19.5); asked where they measure from, no answer yet. Step 4 `approach_far_deg` 12 → 8 proposed, not made.
 
 ## Conventions
 
