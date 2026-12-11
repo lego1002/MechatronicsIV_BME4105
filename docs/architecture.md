@@ -42,9 +42,9 @@
 沿牆右側讀數 `wall_dist` 15 cm、前方 `front_stop` 20 cm 停車（12-09 使用者 15 → 10 → 15，12-10 改成 20）；風扇全程開著，只有看到紅圈時關掉（見下面）。
 參數都在 `ros2_ws/src/vacuum_mission/config/mission.yaml`，程式是 `mission_node.py` 的 `route()`。
 
-![路線圖（12-03 舊版 10 步，還沒照 14 步重畫）](route.svg)
+![路線圖（12-11 版，14 步）](route.svg)
 
-（圖由 `docs/route_svg.py` 產生，改參數後重畫。）
+（圖由 `docs/route_svg.py` 產生：`python3 docs/route_svg.py docs/route.svg`，參數寫在程式開頭，要跟 `mission.yaml` 一致。線是車子右前角（前方超音波）的軌跡；吸嘴現在的大小沒量，所以沒畫吸口範圍。）
 
 | # | 動作 | 怎麼控制方向 | 停止條件 |
 |---|---|---|---|
